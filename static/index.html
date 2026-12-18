@@ -1109,7 +1109,7 @@
           <p class="text-muted mb-0">查看各账号的发布记录、趋势统计与外部发品 API 接入</p>
         </div>
         <div class="d-flex align-items-center gap-2">
-          <button type="button" class="btn btn-outline-primary btn-sm pm-header-token-btn" onclick="showCreateExternalTokenModal(['products:publish', 'products:read'])">
+          <button type="button" class="btn btn-outline-primary btn-sm pm-header-token-btn" data-feature="external" onclick="showCreateExternalTokenModal(['products:publish', 'products:read'])">
             <i class="bi bi-key me-1"></i>新建发品 Token
           </button>
           <button type="button" class="btn btn-primary btn-sm" onclick="loadPublishManage(pmPage)">
@@ -2046,7 +2046,7 @@
 
         <!-- 外部授权发货集成与待核查管理 -->
         <div class="row mt-4 g-3">
-          <div class="col-lg-6">
+          <div class="col-lg-6" data-feature="external">
             <div class="card h-100">
               <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <div>
@@ -3828,7 +3828,7 @@
         </div>
 
         <!-- 外部授权 API Token（统一最小权限鉴权：支持商品发布与外部授权发货） -->
-        <div class="row mt-4">
+        <div class="row mt-4" data-feature="external">
           <div class="col-12">
             <div class="card">
               <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
@@ -4077,7 +4077,7 @@
           <i class="bi bi-people me-2"></i>
           用户管理
         </h2>
-        <p class="text-muted mb-0">管理系统中的所有用户账号</p>
+        <p class="text-muted mb-0">管理账号、用户组和个人权限</p>
       </div>
       <div class="content-body">
         <!-- 统计信息 -->
@@ -4116,6 +4116,22 @@
           </div>
         </div>
 
+        <div class="card mb-4" id="permissionGroups">
+          <div class="card-header d-flex flex-wrap align-items-center justify-content-between gap-2">
+            <h5 class="mb-0"><i class="bi bi-collection me-2"></i>用户组</h5>
+            <button class="btn btn-primary btn-sm" id="newAccessGroup" disabled><i class="bi bi-plus-lg me-1"></i>新增用户组</button>
+          </div>
+          <div class="card-body">
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+              <label class="fw-semibold" for="defaultAccessGroup">注册默认组</label>
+              <select id="defaultAccessGroup" class="form-select form-select-sm w-auto" style="max-width:100%" disabled></select>
+              <button class="btn btn-outline-primary btn-sm" id="saveAccessDefault" disabled>保存默认组</button>
+              <small class="text-muted">仅影响之后注册的新用户</small>
+            </div>
+            <div id="accessGroupRows"></div>
+          </div>
+        </div>
+
         <!-- 用户列表 -->
         <div class="card">
           <div class="card-header d-flex justify-content-between align-items-center">
@@ -4127,6 +4143,10 @@
             </button>
           </div>
           <div class="card-body">
+            <div class="d-flex flex-wrap gap-2 mb-3">
+              <input type="search" class="form-control form-control-sm" id="accessSearch" style="max-width:18rem" placeholder="搜索用户名或邮箱" aria-label="搜索用户名或邮箱">
+              <select class="form-select form-select-sm w-auto" style="max-width:100%" id="accessFilter" aria-label="按用户组筛选"><option value="">全部用户组</option></select>
+            </div>
             <div id="loadingUsers" class="text-center py-4">
               <div class="spinner-border" role="status">
                 <span class="visually-hidden">加载中...</span>
@@ -5435,9 +5455,48 @@
   <!-- 提示消息容器 -->
   <div class="toast-container"></div>
 
+  <div class="modal fade" id="accessEditor" tabindex="-1" aria-labelledby="accessTitle" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-lg">
+      <form class="modal-content" id="accessForm">
+        <div class="modal-header">
+          <h5 id="accessTitle" class="modal-title text-break"></h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+        </div>
+        <div class="modal-body">
+          <div id="accessFields"></div>
+          <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap mt-3 mb-2">
+            <span class="fw-semibold" id="accessSummary" aria-live="polite"></span>
+            <div id="accessActions" class="d-flex gap-2"></div>
+          </div>
+          <div id="accessOptions" class="row gx-3 gy-1"></div>
+          <div class="small text-muted mt-3">管理员身份单独管理。账号管理包含 AI 设置入口，手动发货还需订单权限。外部调用同时受业务权限和授权范围限制。</div>
+        </div>
+        <div class="modal-footer">
+          <span id="accessError" class="text-danger small me-auto" role="alert"></span>
+          <button type="button" class="btn btn-light" data-bs-dismiss="modal">取消</button>
+          <button class="btn btn-primary" type="submit" id="saveAccess">保存权限</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  <style>
+    [data-access-denied], .no-ai [data-action="ai-reply"], .no-reply [data-action="auto-reply"],
+    .no-items .account-action-group-item, .no-orders .account-action-group-flower,
+    .no-orders [data-action="history-rate"], .no-orders [onclick^="runHistoricalAutoComment"],
+    .no-orders .dashboard-orders-card, .no-orders .dashboard-sales-chart-card,
+    .no-orders .d-flex:has(> label > [onchange^="toggleAutoComment"]),
+    .no-delivery .d-flex:has(> label > [onchange^="toggleAutoConfirm"]),
+    .no-delivery .dashboard-half-panels > div:has(.dashboard-delivery-log-table) { display: none !important; }
+    #accessOptions .permission-line { min-height: 3.6rem; border-bottom: 1px solid var(--bs-border-color); }
+    #accessOptions select { width: 6.9rem; flex-shrink: 0; }
+    #accessOptions .form-check-input { cursor: pointer; }
+    #accessGroupRows .group-title { overflow-wrap: anywhere; }
+    #accessEditor .modal-content { max-height: 100%; }
+  </style>
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
   <script src="/static/js/app.js?v=1.2.12"></script>
+  <script src="/static/js/user-permissions.js"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>

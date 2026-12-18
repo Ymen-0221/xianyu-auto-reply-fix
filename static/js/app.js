@@ -139,6 +139,10 @@ const LOADING_SHOW_DELAY = 120;
 // 通用功能 - 菜单切换和导航
 // ================================
 function showSection(sectionName) {
+    if (window.accessCanOpen && !window.accessCanOpen(sectionName)) {
+        showToast('该功能未开通，请联系管理员', 'warning');
+        return;
+    }
     console.log('切换到页面:', sectionName); // 调试信息
 
     // 获取并校验目标内容区域
@@ -417,6 +421,9 @@ function initDarkMode() {
 // ================================
 
 async function fetchDashboardResource(path, fallbackValue) {
+    const key = { 'scheduled-tasks': 'items', keywords: 'reply', 'default-replies': 'reply',
+        'ai-reply-settings': 'ai' }[path.split('/')[1]];
+    if (key && window.hasFeature?.(key) === false) return fallbackValue;
     try {
         const response = await fetch(`${apiBase}${path}`, {
             headers: {
@@ -1274,22 +1281,20 @@ async function loadDashboard() {
         }, 0);
 
         // 加载商品总数
-        const totalItems = await loadItemsCount();
+        const totalItems = window.hasFeature?.('items') === false ? 0 : await loadItemsCount();
         dashboardData.totalItems = totalItems;
 
         // 加载订单看板数据
-        const orderMetrics = await loadOrderDashboardMetrics();
-
-        // 加载销售额摘要数据
-        await loadSalesSummary();
-
-        // 加载销售额图表数据（默认显示最近1周）
-        await loadSalesChart('week');
+        if (window.hasFeature?.('orders') !== false) {
+            await loadOrderDashboardMetrics();
+            await loadSalesSummary();
+            await loadSalesChart('week');
+        }
 
         // 更新仪表盘显示
         renderDashboardAccountOverview(accountsWithKeywords, totalItems);
         scheduleDashboardRuntimeAutoRetry(accountsWithKeywords);
-        await loadDashboardDeliveryLogs();
+        if (window.hasFeature?.('delivery') !== false) await loadDashboardDeliveryLogs();
     }
     } catch (error) {
     console.error('加载仪表盘数据失败:', error);
@@ -6703,6 +6708,7 @@ async function checkAuth() {
 
     // 检查是否为管理员，显示管理员菜单和功能
     window._isAdminUser = result.is_admin === true;
+    window.syncAccessMenu?.(result);
     if (result.is_admin === true) {
         const adminMenuSection = document.getElementById('adminMenuSection');
         if (adminMenuSection) {
@@ -10825,6 +10831,7 @@ function _getExternalTokenTableBodies() {
 }
 
 async function loadExternalApiTokens() {
+    if (window.hasFeature && !window.hasFeature('external')) return;
     const tbodies = _getExternalTokenTableBodies();
     if (!tbodies.length) return;
     try {
@@ -11245,7 +11252,7 @@ function initMenuManagement() {
 
     const sortedItems = getSortedMenuItems();
 
-    container.innerHTML = sortedItems.map(item => `
+    container.innerHTML = sortedItems.filter(item => !window.accessCanOpen || window.accessCanOpen(item.id)).map(item => `
         <div class="menu-sort-item" draggable="true" data-menu-id="${item.id}">
             <span class="drag-handle">
                 <i class="bi bi-grip-vertical"></i>
@@ -19945,166 +19952,7 @@ async function loadUserManagement() {
         return;
     }
 
-    // 加载数据
-    await loadUserSystemStats();
     await loadUsers();
-}
-
-// 加载用户系统统计信息
-async function loadUserSystemStats() {
-    try {
-        const token = localStorage.getItem('auth_token');
-
-        // 获取用户统计
-        const usersResponse = await fetch('/admin/users', {
-            headers: {
-                'Authorization': `Bearer ${token}`
-            }
-        });
-
-        if (usersResponse.ok) {
-            const usersData = await usersResponse.json();
-            document.getElementById('totalUsers').textContent = usersData.users.length;
-        }
-
-        // 获取Cookie统计
-        const cookiesResponse = await fetch(`${apiBase}/admin/data/cookies`, {
-            headers: {
-                'Authorization': `Bearer ${token}`
-            }
-        });
-
-        if (cookiesResponse.ok) {
-            const cookiesData = await cookiesResponse.json();
-            document.getElementById('totalUserCookies').textContent = cookiesData.data ? cookiesData.data.length : 0;
-        }
-
-        // 获取卡券统计
-        const cardsResponse = await fetch(`${apiBase}/admin/data/cards`, {
-            headers: {
-                'Authorization': `Bearer ${token}`
-            }
-        });
-
-        if (cardsResponse.ok) {
-            const cardsData = await cardsResponse.json();
-            document.getElementById('totalUserCards').textContent = cardsData.data ? cardsData.data.length : 0;
-        }
-
-    } catch (error) {
-        console.error('加载系统统计失败:', error);
-    }
-}
-
-// 加载用户列表
-async function loadUsers() {
-    const loadingDiv = document.getElementById('loadingUsers');
-    const usersListDiv = document.getElementById('usersList');
-    const noUsersDiv = document.getElementById('noUsers');
-
-    // 显示加载状态
-    loadingDiv.style.display = 'block';
-    usersListDiv.style.display = 'none';
-    noUsersDiv.style.display = 'none';
-
-    try {
-        const token = localStorage.getItem('auth_token');
-        const response = await fetch('/admin/users', {
-            headers: {
-                'Authorization': `Bearer ${token}`
-            }
-        });
-
-        if (response.ok) {
-            const data = await response.json();
-            loadingDiv.style.display = 'none';
-
-            if (data.users && data.users.length > 0) {
-                usersListDiv.style.display = 'block';
-                displayUsers(data.users);
-            } else {
-                noUsersDiv.style.display = 'block';
-            }
-        } else {
-            throw new Error('获取用户列表失败');
-        }
-    } catch (error) {
-        console.error('加载用户列表失败:', error);
-        loadingDiv.style.display = 'none';
-        noUsersDiv.style.display = 'block';
-        showToast('加载用户列表失败', 'danger');
-    }
-}
-
-// 显示用户列表
-function displayUsers(users) {
-    const usersListDiv = document.getElementById('usersList');
-    usersListDiv.innerHTML = '';
-
-    users.forEach(user => {
-        const userCard = createUserCard(user);
-        usersListDiv.appendChild(userCard);
-    });
-}
-
-// 创建用户卡片
-function createUserCard(user) {
-    const col = document.createElement('div');
-    col.className = 'col-md-6 col-lg-4 mb-3';
-
-    // 使用is_admin字段判断是否为管理员
-    const isAdmin = user.is_admin === true;
-    const badgeClass = isAdmin ? 'bg-danger' : 'bg-primary';
-    const badgeText = isAdmin ? '管理员' : '普通用户';
-
-    // 获取当前登录用户的ID
-    let currentUserId = null;
-    try {
-        const userInfo = JSON.parse(localStorage.getItem('user_info') || '{}');
-        currentUserId = userInfo.user_id;
-    } catch (e) {
-        console.error('解析用户信息失败:', e);
-    }
-    const isSelf = user.id === currentUserId;
-
-    col.innerHTML = `
-        <div class="card user-card h-100">
-            <div class="card-body">
-                <div class="d-flex justify-content-between align-items-start mb-2">
-                    <h6 class="card-title mb-0">${user.username}</h6>
-                    <span class="badge ${badgeClass}">${badgeText}</span>
-                </div>
-                <p class="card-text text-muted small">
-                    <i class="bi bi-envelope me-1"></i>${user.email || '未设置邮箱'}
-                </p>
-                <p class="card-text text-muted small">
-                    <i class="bi bi-calendar me-1"></i>注册时间：${formatDateTime(user.created_at)}
-                </p>
-                <div class="d-flex justify-content-between align-items-center">
-                    <small class="text-muted">
-                        Cookie数: ${user.cookie_count || 0} |
-                        卡券数: ${user.card_count || 0}
-                    </small>
-                    <div class="btn-group btn-group-sm">
-                        ${!isSelf ? `
-                            <button class="btn ${isAdmin ? 'btn-warning' : 'btn-outline-success'}"
-                                    onclick="toggleUserAdmin('${user.id}', '${user.username}', ${!isAdmin})"
-                                    title="${isAdmin ? '取消管理员权限' : '设置为管理员'}">
-                                <i class="bi ${isAdmin ? 'bi-person-dash' : 'bi-person-check'}"></i>
-                            </button>
-                            <button class="btn btn-outline-danger" onclick="deleteUser('${user.id}', '${user.username}')">
-                                <i class="bi bi-trash"></i>
-                            </button>
-                        ` : `
-                            <span class="badge bg-secondary">当前用户</span>
-                        `}
-                    </div>
-                </div>
-            </div>
-        </div>
-    `;
-
-    return col;
 }
 
 // 切换用户管理员状态
@@ -20181,7 +20029,6 @@ async function confirmDeleteUser() {
             showToast(data.message || '用户删除成功', 'success');
 
             // 刷新页面数据
-            await loadUserSystemStats();
             await loadUsers();
         } else {
             const errorData = await response.json();
@@ -20199,9 +20046,7 @@ async function confirmDeleteUser() {
 
 // 刷新用户列表
 async function refreshUsers() {
-    await loadUserSystemStats();
-    await loadUsers();
-    showToast('用户列表已刷新', 'success');
+    if (await loadUsers()) showToast('用户列表已刷新', 'success');
 }
 
 // ================================

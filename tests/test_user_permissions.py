@@ -1,0 +1,190 @@
+"""在临时 SQLite 与 Chromium 内验证组继承、动态鉴权和管理界面。"""
+from contextlib import chdir
+import importlib
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+from loguru import logger
+
+from utils.access_control import FEATURES, initialize_access
+
+
+class AccessTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[1]
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(directory))
+        self.enterContext(mock.patch.dict(os.environ, {
+            'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode(),
+            'DB_PATH': str(Path(directory) / 'initial.db'), 'SQL_LOG_ENABLED': 'false',
+        }))
+        self.enterContext(mock.patch.object(logger, '_log'))
+        self.enterContext(mock.patch('file_log_collector.setup_file_logging'))
+        db_module = importlib.import_module('db_manager')
+        self.server = importlib.import_module('reply_server')
+        self.db = db_module.DBManager(str(Path(directory) / 'case.db'))
+        self.addCleanup(self.db.close)
+        for module in (db_module, self.server):
+            self.enterContext(mock.patch.object(module, 'db_manager', self.db))
+        self.db.create_user('seller', 'seller@example.invalid', secrets.token_urlsafe(16))
+        self.uid = self.db.get_user_by_username('seller')['id']
+        self.admin_id = self.db.get_user_by_username('admin')['id']
+        self.enterContext(mock.patch.object(self.server, 'SESSION_TOKENS', {
+            name: dict(username=name, user_id=uid, is_admin=name == 'admin', timestamp=time.time())
+            for name, uid in [('seller', self.uid), ('admin', self.admin_id)]
+        }))
+        self.client = TestClient(self.server.app)
+        self.addCleanup(self.client.close)
+        self.admin = {'Authorization': 'Bearer admin'}
+        self.seller = {'Authorization': 'Bearer seller'}
+        self.groups = '/admin/permission-groups'
+        self.member = f'/admin/users/{self.uid}/permissions'
+        self.initial = self.db.access.groups()[0]['id']
+
+    def create(self, *keys):
+        response = self.client.post(self.groups, headers=self.admin, json={'name': '试用', 'permissions': keys})
+        self.assertEqual(response.status_code, 200)
+        return response.json()['id']
+
+    def assign(self, group_id, **overrides):
+        response = self.client.put(self.member, headers=self.admin, json=dict(group_id=group_id, overrides=overrides))
+        self.assertEqual(response.status_code, 200)
+        return response.json()['permissions']
+
+    def test_inherit_reassign_revert_and_delete(self):
+        self.assertEqual(self.db.access.profile(self.uid)['permissions'], list(FEATURES))
+        group = self.create('orders', 'items')
+        path = self.groups + '/' + str(group)
+        self.assertEqual(set(self.assign(group, orders=False, ai=True)), {'items', 'ai'})
+        self.assertEqual(self.client.delete(path, headers=self.admin).status_code, 409)
+        result = self.client.put(path, headers=self.admin, json=dict(name='新组名', permissions=['chat', 'orders']))
+        self.assertEqual(result.status_code, 200)
+        verify = self.client.get('/verify', headers=self.seller).json()
+        self.assertEqual(set(verify['permissions']), {'chat', 'ai'})
+        self.assertEqual(set(self.assign(group)), {'chat', 'orders'})
+        self.assign(self.initial)
+        self.assertEqual(self.client.delete(path, headers=self.admin).status_code, 200)
+        self.assertEqual(self.client.delete(self.groups + '/' + str(self.initial), headers=self.admin).status_code, 409)
+
+    def test_registration_uses_new_default_only_and_survives_init(self):
+        group = self.create('reply')
+        path = self.groups + '/' + str(group)
+        self.assertEqual(self.client.put(path + '/default', headers=self.admin).status_code, 200)
+        self.db.set_system_setting('registration_enabled', 'true')
+        with mock.patch.object(self.db, 'verify_email_code', return_value=True):
+            result = self.client.post('/register', json=dict(username='new', email='new@example.invalid',
+                verification_code='123456', password=secrets.token_urlsafe(16)))
+        self.assertTrue(result.json()['success'])
+        uid = self.db.get_user_by_username('new')['id']
+        with self.db.conn:
+            initialize_access(self.db.conn.cursor())
+        self.assertEqual(self.db.access.profile(uid)['permissions'], ['reply'])
+        self.assertEqual(self.db.access.profile(self.uid)['group_id'], self.initial)
+        self.assertEqual(sum(g['is_default'] for g in self.db.access.groups()), 1)
+        self.assertEqual(self.client.delete(path, headers=self.admin).status_code, 409)
+
+    def test_admin_validation_and_live_session(self):
+        spec = {'name': '试用', 'permissions': []}
+        for headers, code in [({}, 401), (self.seller, 403)]:
+            self.assertEqual(self.client.post(self.groups, headers=headers, json=spec).status_code, code)
+        group = self.create()
+        for name, keys, status in [('试用', [], 409), ('  ', [], 400), ('未知', ['admin'], 400)]:
+            result = self.client.post(self.groups, headers=self.admin, json=dict(name=name, permissions=keys))
+            self.assertEqual(result.status_code, status)
+        for uid, keys, status in [(self.admin_id, {}, 400), (self.uid, {'admin': True}, 400),
+                                  (self.uid, {'reply': 'false'}, 422)]:
+            result = self.client.put(f'/admin/users/{uid}/permissions', headers=self.admin,
+                                     json=dict(group_id=group, overrides=keys))
+            self.assertEqual(result.status_code, status)
+        self.assign(group)
+        for path in ('/items', '/api/orders', '/cards', '/api/message-filters', '/notification-channels',
+                     '/delivery-rules', '/api/chat/accounts', '/api/blacklist/personal', '/backup/export',
+                     '/keywords/account', '/ai-reply-settings', '/product-materials', '/api/external-tokens'):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path, headers=self.seller).status_code, 403)
+        self.assertEqual(self.client.post('/cookies', headers=self.seller, json={}).status_code, 403)
+        self.assign(group, cards=True)
+        self.assertEqual(self.client.get('/cards', headers=self.seller).status_code, 200)
+        for admin, code in [(True, 200), (False, 403)]:
+            self.db.update_user_admin_status(self.uid, admin)
+            self.assertEqual(self.client.get('/admin/users', headers=self.seller).status_code, code)
+
+    def test_external_and_automatic_revocation(self):
+        token = self.db.create_external_api_token(self.uid, 'example', ['products:read'])['token']
+        headers = {'Authorization': 'Bearer ' + token}
+        group = self.create('items', 'delivery')
+        self.assign(group)
+        self.assertTrue(self.db.access.allows(self.uid, 'delivery'))
+        self.assertEqual(self.client.get('/cookies', headers=headers).status_code, 403)
+        self.assign(group, external=True, delivery=False)
+        self.assertEqual(self.client.get('/cookies', headers=headers).status_code, 200)
+        from XianyuAutoAsync import XianyuLive
+        live = mock.Mock(user_id=self.uid)
+        live._feature_enabled = lambda key: XianyuLive._feature_enabled(live, key)
+        self.assertFalse(XianyuLive.can_auto_delivery(live, 'no-real-order'))
+        self.assertFalse(XianyuLive.is_auto_comment_enabled(live))
+        self.assertFalse(live._feature_enabled('ai'))
+
+
+    def test_browser_group_editor_and_override(self):
+        from playwright.sync_api import sync_playwright
+        static = self.root / 'static'
+        html = (static / 'index.html').read_text(encoding='utf8')
+        panel = html[html.index('<!-- 用户管理内容 -->'):html.index('<!-- 数据管理内容 -->')]
+        modal = html[html.index('<div class="modal fade" id="accessEditor"'):html.index('<!-- JS依赖 -->')]
+
+        def route_handler(route):
+            req = route.request
+            path = req.url.removeprefix('http://access.test')
+            if path == '/':
+                return route.fulfill(content_type='text/html', body=panel + modal)
+            if not path.startswith('/admin/'):
+                return route.fulfill(status=404)
+            res = self.client.request(req.method, path, headers={
+                'Authorization': req.headers.get('authorization', ''), 'Content-Type': 'application/json'
+            }, content=req.post_data)
+            route.fulfill(status=res.status_code, content_type='application/json', body=res.text)
+
+        with sync_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest('Chromium not installed')
+            browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
+            page = browser.new_page()
+            page.set_default_timeout(5500)
+            page.route('**/*', route_handler)
+            page.goto('http://access.test/')
+            page.add_style_tag(path=static / 'lib/bootstrap/bootstrap.min.css')
+            page.add_script_tag(path=static / 'lib/bootstrap/bootstrap.bundle.min.js')
+            page.add_script_tag(path=static / 'js/app.js')
+            page.add_script_tag(path=static / 'js/user-permissions.js')
+            self.assertTrue(page.evaluate("""async () => {
+                localStorage.setItem('auth_token','admin');
+                showToast = () => {};
+                return await loadUsers();
+            }"""))
+            page.click('#newAccessGroup')
+            page.fill('#groupName', '浏览组')
+            page.check('#perm-orders')
+            page.click('#saveAccess')
+            page.locator('.group-title', has_text='浏览组').wait_for()
+            page.select_option('#defaultAccessGroup', label='浏览组')
+            page.click('#saveAccessDefault')
+            page.wait_for_function("() => document.querySelector('.group-title').textContent === '浏览组'")
+            page.locator('[data-member]').click()
+            page.select_option('#memberGroup', label='浏览组')
+            page.select_option('#perm-orders', value='deny')
+            page.select_option('#perm-reply', value='allow')
+            self.assertIn('个人禁止', page.inner_text('#effective-orders'))
+            page.set_viewport_size({'width': 390, 'height': 780})
+            self.assertTrue(page.evaluate("() => accessEditor.scrollWidth <= accessEditor.clientWidth"))
+            page.click('#saveAccess')
+            page.get_by_text('已开通 1 项 · 个人设置 2 项').wait_for()
+            self.assertEqual(self.db.access.profile(self.uid)['permissions'], ['reply'])
+            browser.close()

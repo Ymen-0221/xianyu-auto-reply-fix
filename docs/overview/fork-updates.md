@@ -29,6 +29,13 @@
 | 图片上传测试隔离 | tests/test_publish_manage_and_external_scopes.py | 每个临时工作目录单独准备上传目录。单独执行和全量回归都应通过，生产上传目录保持不变。 |
 | 只读检查上游正式版 | auto_updater.py、reply_server.py、static/js/app.js、tests/test_advisory_security_fixes.py | 生产设置 `UPDATE_CHECK_UPSTREAM=GuDong2003/xianyu-auto-reply-fix`。检查同版、更高版、网络失败和无发布记录。检查时不写入版本目录，不把自有定制识别为待覆盖文件，禁止页面直接安装或重启。 |
 | SMTP 配置保存与重新登录 | static/js/app.js、reply_server.py、db_manager.py、tests/test_settings_logs_cookie_security.py | 仅管理员可一次保存七项配置，失败回滚。登录失效后在新标签页登录，回原表单手动重试。用临时数据库、Chromium 和模拟 SMTP 检查授权码不回显、留空保留、465 SSL 和中文发件人地址。保留旧单项接口。 |
+| 用户组、个人权限与注册默认组 | utils/access_control.py、db_manager.py、reply_server.py、XianyuAutoAsync.py、auto_*_task.py、utils/notification_dispatcher.py、static/index.html、static/js/app.js、static/js/user-permissions.js、tests/test_user_permissions.py | 验证默认组注册、既有用户迁移、组增删改、换组与个人例外、管理权限隔离、旧会话与外部授权、自动任务及浏览器。新增路由或后台任务时同步核对权限映射。 |
+
+### 权限升级与回滚
+
+- 首次启动在原 SQLite 库增加 permission_groups、user_permissions、唯一默认组索引及用户增删触发器。旧用户加入初始普通用户组并保留原有业务权限，管理员单独管理。注册默认组仅作用于新用户。仅允许删除无普通成员的非默认组。
+- 每人归属一个组。个人允许或禁止优先于组，恢复继承时移除对应例外。保存后新请求、自动回复和后续任务读取当前权限，已启动的外部操作不强行中断。前台页面每 15 秒和重新可见时核对权限。已撤销权限后仍保留原业务配置。
+- 回滚时保留新增表和触发器并检查数据库完整性。旧版本不执行组和个人限制，已有受限用户时先暂停对外业务访问，复核权限后恢复。不要用旧备份覆盖新增数据。
 
 ## 验证与回滚
 
