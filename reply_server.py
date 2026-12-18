@@ -31,7 +31,7 @@ configure_playwright_node()
 
 import cookie_manager
 from db_manager import db_manager
-from utils.access_control import FEATURES, MENUS, GroupInput, MemberInput, authorize
+from utils.access_control import MENUS, GroupInput, MemberInput, authorize
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
@@ -12921,27 +12921,7 @@ def get_all_users(admin_user: Dict[str, Any] = Depends(require_admin)):
     from db_manager import db_manager
     try:
         log_with_user('info', "查询所有用户信息", admin_user)
-        users = db_manager.get_all_users()
-
-        # 为每个用户添加统计信息
-        for user in users:
-            user_id = user['id']
-            user.update(db_manager.access.profile(user_id) or {})
-            # 统计用户的Cookie数量
-            user_cookies = db_manager.get_all_cookies(user_id)
-            user['cookie_count'] = len(user_cookies)
-
-            # 统计用户的卡券数量
-            user_cards = db_manager.get_all_cards(user_id)
-            user['card_count'] = len(user_cards) if user_cards else 0
-
-            # 隐藏密码字段
-            if 'password_hash' in user:
-                del user['password_hash']
-
-        log_with_user('info', f"返回用户信息，共 {len(users)} 个用户", admin_user)
-        return {"users": users, "groups": db_manager.access.groups(), "features": FEATURES,
-                "current_user_id": admin_user['user_id']}
+        return {**db_manager.access.directory(), "current_user_id": admin_user['user_id']}
     except Exception as e:
         log_with_user('error', f"获取用户信息失败: {str(e)}", admin_user)
         raise HTTPException(status_code=500, detail=str(e))

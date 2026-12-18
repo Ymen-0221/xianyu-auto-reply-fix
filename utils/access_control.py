@@ -102,6 +102,18 @@ class AccessControl:
             owner = self.db.conn.execute('SELECT user_id FROM cookies WHERE id=?', (cookie_id,)).fetchone()
             return bool(owner and self.allows(owner[0], key))
 
+    def directory(self):
+        """列表只取账号、卡券计数，不加载账号凭据和卡券内容。"""
+        with self.db.lock:
+            counts = dict(self.db.conn.execute('SELECT user_id, count(*) FROM cookies GROUP BY user_id'))
+            cards = dict(self.db.conn.execute('SELECT user_id, count(*) FROM cards GROUP BY user_id'))
+            users = self.db.get_all_users()
+            for user in users:
+                uid = user['id']
+                user.update(self.profile(uid) or {})
+                user.update(cookie_count=counts.get(uid, 0), card_count=cards.get(uid, 0))
+            return {'users': users, 'groups': self.groups(), 'features': FEATURES}
+
     def groups(self):
         with self.db.lock:
             rows = self.db.conn.execute("""
@@ -245,4 +257,3 @@ def authorize(request, profile, *, external=False):
     if required - allowed:
         labels = '、'.join(FEATURES[key] for key in sorted(required - allowed))
         raise HTTPException(403, f'未开通{labels}权限，请联系管理员')
-

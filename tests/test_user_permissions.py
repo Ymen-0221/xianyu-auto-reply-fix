@@ -58,6 +58,20 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json()['permissions']
 
+    def test_upgrade_existing_users_and_cleanup(self):
+        with self.db.conn as conn:
+            # 模拟在权限功能上线前已经注册的普通用户。
+            conn.execute('DELETE FROM user_permissions')
+            conn.execute('DELETE FROM permission_groups')
+            initialize_access(conn.cursor())
+        self.assertEqual(self.db.access.profile(self.uid)['permissions'], list(FEATURES))
+        self.assertTrue(self.db.access.profile(self.admin_id)['is_admin'])
+        self.assertEqual(self.db.access.groups()[0]['members'], 1)
+        with self.db.conn as conn:
+            conn.execute('DELETE FROM users WHERE id=?', (self.uid,))
+        self.assertIsNone(conn.execute('SELECT 1 FROM user_permissions WHERE user_id=?', (self.uid,)).fetchone())
+        self.assertEqual(self.client.get('/cards', headers=self.seller).status_code, 401)
+
     def test_inherit_reassign_revert_and_delete(self):
         self.assertEqual(self.db.access.profile(self.uid)['permissions'], list(FEATURES))
         group = self.create('orders', 'items')

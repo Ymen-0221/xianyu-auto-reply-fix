@@ -36,7 +36,11 @@
 
     let checking = false;
     async function refreshAccess() {
-        if (checking || !current || document.hidden || !localStorage.getItem('auth_token')) return;
+        if (checking || !current || document.hidden) return;
+        if (!localStorage.getItem('auth_token')) {
+            location.replace('/login.html');
+            return;
+        }
         checking = true;
         try {
             const res = await fetch('/verify', {headers: {Authorization: 'Bearer ' + getAuthToken()}});
