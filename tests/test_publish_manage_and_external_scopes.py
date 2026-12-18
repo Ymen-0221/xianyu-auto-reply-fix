@@ -30,6 +30,8 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
 
         cls.stack.enter_context(mock.patch.object(sys, 'path', [str(cls.repo_root), *sys.path]))
         cls.stack.enter_context(chdir(cls.temp_dir))
+        # 整套测试会复用已导入的图片管理器，当前临时目录也需要独立的上传路径。
+        Path('static/uploads/images').mkdir(parents=True, exist_ok=True)
         cls.stack.enter_context(mock.patch.dict(os.environ, {
             'DB_PATH': str(Path(cls.temp_dir) / 'init-pr155.db'),
             'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode('ascii'),

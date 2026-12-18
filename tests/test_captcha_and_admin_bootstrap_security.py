@@ -55,7 +55,10 @@ class CaptchaAndAdminBootstrapSecurityTests(unittest.TestCase):
     # ---------- 废弃刮刮乐远程控制与商品搜索下线（GHSA-6hfh-73fq-cmq8） ----------
 
     def test_legacy_captcha_remote_control_and_item_search_routes_removed(self):
-        registered_paths = {getattr(route, 'path', '') for route in self.server.app.routes}
+        app = self.server.app
+        registered_paths = {getattr(route, 'path', '') for route in app.routes}
+        # 新版 FastAPI 延迟展开子路由，合并 OpenAPI 路径，保留对 WebSocket 等非文档路由的检查。
+        registered_paths.update(app.openapi()['paths'])
         for removed_path in (
             '/api/captcha/ws/{session_id}',
             '/api/captcha/sessions',
