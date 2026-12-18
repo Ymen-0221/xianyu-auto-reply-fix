@@ -216,10 +216,10 @@ def required_features(method, path):
                 return {'reply'}
     if root == 'api/orders' and parts[-1] in ('deliver', 'confirm-retry'):
         return {'orders', 'delivery'}
-    if root == 'api/external' and len(parts) > 2:
+    if root == 'api/external' and parts[2] != 'token-info':
         return {'external', 'delivery', 'orders'}
     if root == 'api/chat':
-        if parts[-1] in ('connect', 'disconnect') or parts[2] in ('connect', 'disconnect'):
+        if parts[2] in ('connect', 'disconnect'):
             return {'chat', 'accounts'}
         if parts[2] in ('blacklist-status', 'blacklist-toggle'):
             return {'chat', 'blacklist'}
