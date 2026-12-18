@@ -570,7 +570,8 @@ console.log('NODE_XSS_CHECK_OK');
         self.enterContext(mock.patch.object(self.server, 'UPDATE_CHECK_UPSTREAM', repo))
         self.enterContext(mock.patch.object(self.server, 'get_updater', return_value=updater))
         sessions = self.enterContext(mock.patch('auto_updater.aiohttp.ClientSession'))
-        session = sessions.return_value.__aenter__.return_value
+        session = mock.MagicMock()
+        sessions.return_value.__aenter__.return_value = session
         response = session.get.return_value.__aenter__.return_value
         response.raise_for_status = mock.Mock()
         response.json = mock.AsyncMock()
