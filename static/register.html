@@ -225,15 +225,16 @@
                     <label for="verificationCode" class="form-label">
                         <i class="bi bi-shield-check me-1"></i>邮箱验证码
                     </label>
-                    <div class="input-group">
+                    <div class="input-group mb-1">
                         <input type="text" class="form-control" id="verificationCode" name="verificationCode"
-                               placeholder="输入6位验证码" maxlength="6" required>
+                               placeholder="输入6位验证码" maxlength="6" aria-describedby="codeStatus emailCodeHint" required>
                         <button type="button" class="btn btn-code" id="sendCodeBtn" onclick="sendVerificationCode()" disabled>
                             发送验证码
                         </button>
                     </div>
                     <div class="form-text">
                         <span id="codeStatus">请先验证图形验证码</span>
+                        <div id="emailCodeHint">没收到验证码？请检查<strong>垃圾邮件箱</strong>。</div>
                     </div>
                 </div>
 
