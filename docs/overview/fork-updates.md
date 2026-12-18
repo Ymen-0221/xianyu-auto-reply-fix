@@ -27,6 +27,7 @@
 | 更新与回滚规则 | AGENTS.md、docs/overview/fork-updates.md | 核对仓库、基线、更新分支、全量差异、回归和部署边界。确认指南仍被 Git 跟踪。 |
 | 子路由回归检查 | tests/test_captcha_and_admin_bootstrap_security.py | 兼容 FastAPI 延迟加载子路由，结合实际路由和 OpenAPI 路径核对原有断言，保留对非文档路由的检查。 |
 | 图片上传测试隔离 | tests/test_publish_manage_and_external_scopes.py | 每个临时工作目录单独准备上传目录。单独执行和全量回归都应通过，生产上传目录保持不变。 |
+| 只读检查上游正式版 | auto_updater.py、reply_server.py、static/js/app.js、tests/test_advisory_security_fixes.py | 生产设置 `UPDATE_CHECK_UPSTREAM=GuDong2003/xianyu-auto-reply-fix`。检查同版、更高版、网络失败和无发布记录。检查时不写入版本目录，不把自有定制识别为待覆盖文件，禁止页面直接安装或重启。 |
 
 ## 验证与回滚
 

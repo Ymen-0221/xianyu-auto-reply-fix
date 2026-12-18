@@ -24,6 +24,8 @@ import hashlib
 import shutil
 import tempfile
 import asyncio
+import re
+import time
 import aiohttp
 from pathlib import Path
 from datetime import datetime
@@ -168,8 +170,9 @@ class AutoUpdater:
         self.progress = UpdateProgress(status=UpdateStatus.IDLE)
         self._update_callbacks: List[callable] = []
         
-        # 确保备份目录存在
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        # 只有实际备份文件时才创建目录，版本检查也应支持只读部署。
+        self._release_lock = asyncio.Lock()
+        self._release_cache = None
         
         logger.info(
             "自动更新器初始化: "
@@ -322,6 +325,58 @@ class AutoUpdater:
                 return asset.get("browser_download_url")
         return None
     
+    async def check_upstream_release(self, repo: str) -> Dict[str, Any]:
+        """定制部署仅比较正式版号，不下载或应用上游文件清单。"""
+        async with self._release_lock:
+            key = (repo, self.refresh_current_version())
+            if self._release_cache:
+                cached_key, expires, result = self._release_cache
+                if key == cached_key and time.monotonic() < expires:
+                    return result
+
+            try:
+                result = await self._compare_upstream_release(repo)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                logger.warning(f"无法检查上游正式版: {type(exc).__name__}: {exc}")
+                message = "无法获取上游正式版，请稍后重试"
+                if isinstance(exc, aiohttp.ClientResponseError):
+                    if exc.status in (403, 429):
+                        message = "GitHub 暂时限制了更新查询，请稍后重试"
+                    elif exc.status == 404:
+                        message = "未找到上游仓库的正式发布版本"
+                elif isinstance(exc, ValueError):
+                    message = "无法识别正式版信息，请检查版本号"
+                result = {"success": False, "check_only": True, "message": message}
+            ttl = 300 if result["success"] else 20
+            self._release_cache = (key, time.monotonic() + ttl, result)
+            return result
+
+    async def _compare_upstream_release(self, repo: str) -> Dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise ValueError("上游仓库名无效")
+        url = f"{self.DEFAULT_GITHUB_API_BASE}/repos/{repo}/releases/latest"
+        # 公开上游查询不携带自有仓库凭据。
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.get(url, headers={"Accept": "application/vnd.github+json"}) as response:
+                response.raise_for_status()
+                release = await response.json()
+
+        def version_parts(tag):
+            if not isinstance(tag, str) or not re.fullmatch(r"[vV]?[0-9]+[.][0-9]+[.][0-9]+", tag):
+                raise ValueError("正式版号无效")
+            return tuple(map(int, tag.lstrip("vV").split(".")))
+
+        latest = release.get("tag_name") if isinstance(release, dict) else None
+        current = self.current_version
+        newer = version_parts(latest) > version_parts(current)
+        message = (f"上游已发布 {latest}，请通过自有仓库合并并部署"
+                   if newer else f"当前版本 {current}，上游暂无更新的正式版")
+        return {"success": True, "data": {
+            "check_only": True, "has_update": newer, "current_version": current,
+            "latest_version": latest, "new_version": latest if newer else "",
+            "message": message,
+        }}
+
     async def check_for_updates(self) -> Optional[UpdateManifest]:
         """
         检查是否有可用更新
@@ -897,6 +952,8 @@ class AutoUpdater:
         try:
             cutoff_time = datetime.now().timestamp() - (keep_days * 24 * 60 * 60)
             
+            if not self.backup_dir.is_dir():
+                return
             for backup_dir in self.backup_dir.iterdir():
                 if backup_dir.is_dir():
                     if backup_dir.stat().st_mtime < cutoff_time:

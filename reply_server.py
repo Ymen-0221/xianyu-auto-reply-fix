@@ -17691,6 +17691,10 @@ async def refresh_order_status(order_id: str, current_user: Dict[str, Any] = Dep
 from auto_updater import get_updater, UpdateStatus, init_updater
 from pydantic import BaseModel as PydanticBaseModel
 
+# 独立于 fork 的公告来源。配置上游后，后台只查询正式版本。
+UPDATE_CHECK_UPSTREAM = os.getenv("UPDATE_CHECK_UPSTREAM", "").strip()
+
+
 class UpdateCheckResponse(PydanticBaseModel):
     """更新检查响应"""
     has_update: bool
@@ -17734,6 +17738,8 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
     """
     try:
         updater = get_updater()
+        if UPDATE_CHECK_UPSTREAM:
+            return await updater.check_upstream_release(UPDATE_CHECK_UPSTREAM)
         manifest = await updater.check_for_updates()
         
         if manifest is None:
@@ -17809,6 +17815,8 @@ async def apply_updates(admin_user: Dict[str, Any] = Depends(require_admin)):
     下载并安装所有可用更新（仅管理员；Docker 环境下默认禁用）
     """
     try:
+        if UPDATE_CHECK_UPSTREAM:
+            raise HTTPException(status_code=403, detail="当前部署仅允许检查版本，请通过自有仓库更新")
         if is_docker_hot_update_blocked():
             raise HTTPException(
                 status_code=403,
@@ -18032,6 +18040,8 @@ async def restart_application(admin_user: Dict[str, Any] = Depends(require_admin
     注意：此操作会重启整个应用
     """
     try:
+        if UPDATE_CHECK_UPSTREAM:
+            raise HTTPException(status_code=403, detail="当前部署仅允许检查版本，请通过自有仓库更新")
         if is_docker_hot_update_blocked():
             raise HTTPException(
                 status_code=403,

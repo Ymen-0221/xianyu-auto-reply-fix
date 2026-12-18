@@ -559,6 +559,56 @@ console.log('NODE_XSS_CHECK_OK');
             self.assertEqual(allowed_resp.status_code, 200)
             self.assertTrue(allowed_resp.json()['success'])
 
+    def test_read_only_release_check(self):
+        from auto_updater import AutoUpdater
+        import aiohttp
+
+        repo = 'example/upstream'
+        root = Path(self.temp_dir) / 'read-only-release'
+        updater = AutoUpdater(app_dir=str(root), current_version='v2.2.0')
+        self.assertFalse(root.exists())
+        self.enterContext(mock.patch.object(self.server, 'UPDATE_CHECK_UPSTREAM', repo))
+        self.enterContext(mock.patch.object(self.server, 'get_updater', return_value=updater))
+        sessions = self.enterContext(mock.patch('auto_updater.aiohttp.ClientSession'))
+        session = sessions.return_value.__aenter__.return_value
+        response = session.get.return_value.__aenter__.return_value
+        response.raise_for_status = mock.Mock()
+        response.json = mock.AsyncMock()
+        headers = self._auth_headers(self.admin_token)
+
+        def check():
+            return self.client.get('/api/update/check', headers=headers).json()
+
+        response.json.return_value = {'tag_name': 'v2.10.0'}
+        result = check()
+        self.assertTrue(result['success'])
+        self.assertTrue(result['data']['check_only'])
+        self.assertTrue(result['data']['has_update'])
+        self.assertEqual(result['data']['new_version'], 'v2.10.0')
+        self.assertEqual(check(), result)
+        session.get.assert_called_once_with(
+            'https://api.github.com/repos/example/upstream/releases/latest',
+            headers={'Accept': 'application/vnd.github+json'},
+        )
+        for tag in ('2.2.0', 'v2.1.9'):
+            updater._release_cache = None
+            response.json.return_value = {'tag_name': tag}
+            data = check()['data']
+            self.assertFalse(data['has_update'])
+            self.assertFalse(data['new_version'])
+        for error in (TimeoutError(), aiohttp.ClientResponseError(
+                mock.Mock(), (), status=404), aiohttp.ClientResponseError(mock.Mock(), (), status=429), None):
+            updater._release_cache = None
+            response.raise_for_status.side_effect = error
+            response.json.return_value = {}
+            failure = check()
+            self.assertFalse(failure['success'])
+            self.assertTrue(failure['message'])
+            self.assertNotIn('data', failure)
+        for action in ('apply', 'restart'):
+            self.assertEqual(self.client.post('/api/update/' + action, headers=headers).status_code, 403)
+        self.assertFalse(root.exists())
+
     def test_auto_updater_enforces_strict_hash_and_path_bounds(self):
         from auto_updater import AutoUpdater, FileUpdate, UpdateManifest
         from generate_update_manifest import generate_manifest

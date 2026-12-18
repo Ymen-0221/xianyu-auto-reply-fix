@@ -22821,6 +22821,7 @@ async function checkHotUpdate() {
         const result = await response.json();
         
         if (!result.success) {
+            if (result.check_only) return { check_only: true, message: result.message, failed: true };
             console.warn('热更新检查返回错误:', result.message);
             return null;
         }
@@ -22854,6 +22855,11 @@ async function performHotUpdate() {
             return;
         }
         
+        if (checkResult.check_only) {
+            showToast(checkResult.message, checkResult.failed ? 'danger' : 'info');
+            return;
+        }
+
         if (!checkResult.has_update) {
             showToast('已是最新版本，无需更新', 'info');
             resetHotUpdateBtn();
