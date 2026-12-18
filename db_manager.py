@@ -4601,6 +4601,16 @@ Cookie数量: {cookie_count}
                 self.conn.rollback()
                 return False
 
+    def set_smtp_settings(self, settings: Dict[str, str]) -> None:
+        """在同一事务保存 SMTP 字段，保持原有字段说明。"""
+        with self.lock, self.conn:
+            if 'smtp_password' not in settings and not self.get_system_setting('smtp_password'):
+                raise ValueError('未配置 SMTP 授权码')
+            self.conn.executemany("""
+                INSERT INTO system_settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+            """, settings.items())
+
     def get_all_system_settings(self) -> Dict[str, str]:
         """获取所有系统设置"""
         with self.lock:
@@ -5092,13 +5102,16 @@ Cookie数量: {cookie_count}
 
             # 从系统设置读取SMTP配置
             try:
-                smtp_server = self.get_system_setting('smtp_server') or ''
-                smtp_port = int(self.get_system_setting('smtp_port') or 0)
-                smtp_user = self.get_system_setting('smtp_user') or ''
-                smtp_password = self.get_system_setting('smtp_password') or ''
-                smtp_from = (self.get_system_setting('smtp_from') or '').strip() or smtp_user
-                smtp_use_tls = (self.get_system_setting('smtp_use_tls') or 'true').lower() == 'true'
-                smtp_use_ssl = (self.get_system_setting('smtp_use_ssl') or 'false').lower() == 'true'
+                # 从同一份快照读取，避免并发保存时混用新旧账号和授权码。
+                with self.lock:
+                    smtp = dict(self.conn.execute("SELECT key, value FROM system_settings WHERE key GLOB 'smtp_*'"))
+                smtp_server = smtp.get('smtp_server') or ''
+                smtp_port = int(smtp.get('smtp_port') or 0)
+                smtp_user = smtp.get('smtp_user') or ''
+                smtp_password = smtp.get('smtp_password') or ''
+                smtp_from = (smtp.get('smtp_from') or '').strip() or smtp_user
+                smtp_use_tls = (smtp.get('smtp_use_tls') or 'true').lower() == 'true'
+                smtp_use_ssl = (smtp.get('smtp_use_ssl') or 'false').lower() == 'true'
             except Exception as e:
                 logger.error(f"读取SMTP系统设置失败: {e}")
                 # 如果读取配置失败，使用API方式
@@ -5128,10 +5141,11 @@ Cookie数量: {cookie_count}
             import smtplib
             from email.mime.text import MIMEText
             from email.mime.multipart import MIMEMultipart
+            from email.utils import formataddr
 
             msg = MIMEMultipart()
             msg['Subject'] = subject
-            msg['From'] = smtp_from
+            msg['From'] = formataddr((smtp_from if smtp_from != smtp_user else '', smtp_user))
             msg['To'] = email
 
             msg.attach(MIMEText(text_content, 'plain', 'utf-8'))

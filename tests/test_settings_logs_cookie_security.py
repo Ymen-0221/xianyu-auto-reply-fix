@@ -128,6 +128,122 @@ class BatchOneSecurityTests(unittest.TestCase):
         admin_resp_after = self.client.get('/system-settings', headers=self.headers('admin'))
         self.assertEqual(admin_resp_after.json().get('smtp_password_configured'), 'false')
 
+    def smtp_form(self):
+        return {
+            'smtp_server': 'smtp.qq.com', 'smtp_port': '465',
+            'smtp_user': 'sender@example.invalid', 'smtp_password': 'test-only-code',
+            'smtp_from': '闲鱼服务', 'smtp_use_tls': 'false', 'smtp_use_ssl': 'true',
+        }
+
+    def test_smtp_form_is_admin_only_and_atomic(self):
+        data = self.smtp_form()
+        self.db.set_system_setting('smtp_password', '')
+        original = self.db.get_all_system_settings()
+
+        def save(headers, **changes):
+            return self.client.put('/system-settings/smtp', headers=headers, json={**data, **changes})
+
+        self.assertEqual(save({}).status_code, 401)
+        self.assertEqual(save(self.headers('regular')).status_code, 403)
+        admin = self.headers('admin')
+        self.assertEqual(save(admin, smtp_password='').status_code, 400)
+        self.assertEqual(save(admin, smtp_port='65536').status_code, 400)
+        self.assertEqual(save(admin, smtp_use_tls='true').status_code, 400)
+        self.assertEqual(save(admin, registration_enabled='true').status_code, 422)
+        self.assertEqual(self.db.get_all_system_settings(), original)
+        self.db.conn.execute("""
+            CREATE TRIGGER fail_last_field BEFORE UPDATE ON system_settings
+            WHEN NEW.key = 'smtp_use_ssl' BEGIN SELECT RAISE(ABORT, 'test failure'); END
+        """)
+        result = save(admin)
+        self.assertEqual(result.status_code, 500)
+        self.assertNotIn(data['smtp_password'], result.text)
+        self.assertEqual(self.db.get_all_system_settings(), original)
+
+    def test_smtp_save_reload_blank_secret_and_display_name(self):
+        from email import message_from_string, policy
+
+        data = self.smtp_form()
+        admin = self.headers('admin')
+        for password in (data['smtp_password'], ''):
+            result = self.client.put('/system-settings/smtp', headers=admin, json={**data, 'smtp_password': password})
+            self.assertEqual(result.status_code, 200)
+            self.assertNotIn(data['smtp_password'], result.text)
+            self.assertEqual({k: self.db.get_system_setting(k) for k in data}, data)
+        loaded = self.client.get('/system-settings', headers=admin)
+        self.assertEqual(loaded.json()['smtp_password_configured'], 'true')
+        self.assertEqual(loaded.json()['smtp_password'], '')
+        self.assertNotIn(data['smtp_password'], loaded.text)
+
+        with mock.patch('smtplib.SMTP_SSL') as ssl, mock.patch('smtplib.SMTP') as plain, \
+                mock.patch.object(self.db, '_send_email_via_api', return_value=False):
+            self.assertTrue(asyncio.run(self.db.send_verification_email('to@example.invalid', '123456')))
+            ssl.assert_called_once_with(data['smtp_server'], 465)
+            plain.assert_not_called()
+            ssl.return_value.starttls.assert_not_called()
+            ssl.return_value.login.assert_called_once_with(data['smtp_user'], data['smtp_password'])
+            message = message_from_string(ssl.return_value.sendmail.call_args.args[2], policy=policy.default)
+            self.assertEqual(message['From'].addresses[0].display_name, data['smtp_from'])
+            self.assertEqual(message['From'].addresses[0].addr_spec, data['smtp_user'])
+
+    def test_smtp_browser_retries_after_login_without_persisting_secret(self):
+        from playwright.sync_api import sync_playwright
+
+        self.db.set_system_setting('smtp_password', '')
+        data = self.smtp_form()
+        puts = []
+
+        def respond(route):
+            req = route.request
+            path = req.url.removeprefix('http://smtp.test')
+            if path == '/':
+                return route.fulfill(content_type='text/html', body='<div id="outgoing-configs"></div>')
+            if path not in ('/system-settings', '/system-settings/smtp'):
+                return route.fulfill(status=404)
+            response = self.client.request(req.method, path, headers={
+                'Authorization': req.headers.get('authorization', ''),
+                'Content-Type': 'application/json',
+            }, content=req.post_data)
+            if req.method == 'PUT':
+                puts.append(response.status_code)
+            route.fulfill(status=response.status_code, content_type='application/json', body=response.text)
+
+        with sync_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest('Install Playwright Chromium to run browser regressions')
+            browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
+            page = browser.new_page()
+            page.set_default_timeout(5000)
+            page.route('**/*', respond)
+            page.goto('http://smtp.test/')
+            page.add_script_tag(path=self.repo_root / 'static/js/app.js')
+            set_token = "token => localStorage.setItem('auth_token', token)"
+            page.evaluate(set_token, self.tokens['admin'])
+            page.evaluate("async () => { showToast = msg => window.lastToast = msg; await loadOutgoingConfigs() }")
+            for key, value in data.items():
+                field = page.locator('#' + key)
+                if key.startswith('smtp_use_'):
+                    field.select_option(value)
+                else:
+                    field.fill(value)
+
+            page.evaluate(set_token, 'expired-session')
+            button = page.locator('#smtp-config-form button')
+            button.click()
+            page.locator('[data-smtp-login] a[href="/login.html"][target="_blank"]').wait_for()
+            self.assertEqual(page.input_value('#smtp_password'), data['smtp_password'])
+            self.assertNotIn(data['smtp_password'], page.evaluate('JSON.stringify([localStorage, sessionStorage])'))
+            self.assertEqual(self.db.get_system_setting('smtp_password'), '')
+            page.evaluate(set_token, self.tokens['admin'])
+            button.click()
+            page.wait_for_selector('#smtp_password:not([required])')
+            self.assertEqual(puts, [401, 200])
+            self.assertEqual(page.input_value('#smtp_password'), '')
+            self.assertEqual(page.input_value('#smtp_from'), data['smtp_from'])
+            self.assertEqual(page.evaluate('window.lastToast'), 'SMTP 配置已保存')
+            self.assertEqual({k: self.db.get_system_setting(k) for k in data}, data)
+            browser.close()
+
     def test_non_admin_cannot_modify_any_global_system_setting(self):
         attempts = [
             ('verification_email_api_url', 'http://127.0.0.1:7777/capture'),

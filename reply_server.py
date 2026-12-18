@@ -3213,6 +3213,16 @@ class SystemSettingIn(BaseModel):
     description: Optional[str] = None
 
 
+class SmtpSettingsIn(BaseModel, extra='forbid'):
+    smtp_server: str
+    smtp_port: str
+    smtp_user: str
+    smtp_password: str = Field(default='', repr=False)
+    smtp_from: str = ''
+    smtp_use_tls: str
+    smtp_use_ssl: str
+
+
 NIGHT_MODE_SYSTEM_SETTING_KEYS = {
     'risk_control_night_mode_enabled',
     'risk_control_night_start_hour',
@@ -8691,6 +8701,36 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)
         return settings
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put('/system-settings/smtp')
+def update_smtp_settings(
+    settings: SmtpSettingsIn,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """一次校验并保存完整表单，授权码留空时沿用已保存的值。"""
+    from db_manager import db_manager
+
+    values = {
+        key: _validate_system_setting_value(key, value if key == 'smtp_password' else value.strip())
+        for key, value in settings.model_dump().items()
+    }
+    if not all(values[key] for key in ('smtp_server', 'smtp_port', 'smtp_user')):
+        raise HTTPException(status_code=400, detail='请填写 SMTP 服务器、端口和发件邮箱')
+    if any('\r' in v or '\n' in v for v in values.values()):
+        raise HTTPException(status_code=400, detail='SMTP 配置不能包含换行符')
+    if values['smtp_use_tls'] == values['smtp_use_ssl'] == 'true':
+        raise HTTPException(status_code=400, detail='SSL 和 STARTTLS 只能开启一项')
+    if not values['smtp_password']:
+        del values['smtp_password']
+    try:
+        db_manager.set_smtp_settings(values)
+    except ValueError:
+        raise HTTPException(status_code=400, detail='首次配置请填写邮箱密码或授权码')
+    except Exception:
+        logger.error('SMTP 配置写入失败')
+        raise HTTPException(status_code=500, detail='SMTP 配置写入失败，请稍后重试')
+    return {'msg': 'SMTP 配置已保存'}
 
 
 @app.put('/system-settings/{key}')

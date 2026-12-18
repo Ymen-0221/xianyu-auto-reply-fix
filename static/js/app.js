@@ -7727,7 +7727,7 @@ const outgoingConfigs = {
                     { value: 'false', text: '否' }
                 ],
                 required: true,
-                help: '是否启用TLS加密（推荐开启）'
+                help: '587 端口通常开启 STARTTLS，465 端口请选“否”'
             },
             {
                 id: 'smtp_use_ssl',
@@ -7738,7 +7738,7 @@ const outgoingConfigs = {
                     { value: 'false', text: '否' }
                 ],
                 required: true,
-                help: '是否启用SSL加密（与TLS二选一）'
+                help: '465 端口通常开启 SSL，不能同时开启 STARTTLS'
             }
         ]
     }
@@ -17495,13 +17495,16 @@ async function loadSystemSettings() {
     try {
         const response = await fetch(`${apiBase}/verify`, {
             headers: {
-                'Authorization': `Bearer ${authToken}`
+                'Authorization': `Bearer ${getAuthToken()}`
             }
         });
 
         if (response.ok) {
             const result = await response.json();
-            const isAdmin = result.is_admin === true;
+            if (!result.authenticated) {
+                showToast('登录已失效，请重新登录后打开系统设置', 'warning');
+            }
+            const isAdmin = result.authenticated && result.is_admin === true;
 
             console.log('用户信息:', result, '是否管理员:', isAdmin);
 
@@ -17906,20 +17909,21 @@ async function updateQQReplySecretKey() {
 async function loadOutgoingConfigs() {
     try {
         const response = await fetch('/system-settings', {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
-            }
+            headers: { 'Authorization': `Bearer ${getAuthToken()}` }
         });
-        
-        if (response.ok) {
-            const settings = await response.json();
-            
-            // 渲染外发配置界面
-            renderOutgoingConfigs(settings);
+        if (response.status === 401) {
+            showToast('登录已失效，请重新登录后加载 SMTP 配置', 'warning');
+            return;
         }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const settings = await response.json();
+        if (!('smtp_password_configured' in settings)) {
+            showToast('需要管理员权限才能查看 SMTP 配置', 'warning');
+            return;
+        }
+        renderOutgoingConfigs(settings);
     } catch (error) {
-        console.error('加载外发配置失败:', error);
-        showToast('加载外发配置失败', 'danger');
+        showToast('加载 SMTP 配置失败，请刷新重试', 'danger');
     }
 }
 
@@ -17944,11 +17948,11 @@ function renderOutgoingConfigs(settings) {
                 </div>
                 <div class="card-body">
                     <p class="text-muted">${smtpConfig.description}</p>
-                    <form id="smtp-config-form" data-smtp-password-configured="${smtpPasswordConfigured ? 'true' : 'false'}">
+                    <form id="smtp-config-form">
                         <div class="row">`;
     
     smtpConfig.fields.forEach(field => {
-        const value = settings[field.id] || '';
+        const value = field.id === 'smtp_password' ? '' : escapeHtml(settings[field.id]);
         const fieldConfig = (field.id === 'smtp_password' && smtpPasswordConfigured)
             ? { ...field, required: false, placeholder: '已配置，留空保持不变' }
             : field;
@@ -17961,6 +17965,11 @@ function renderOutgoingConfigs(settings) {
     });
     
     html += `
+                        </div>
+                        <div class="alert alert-warning" role="alert" data-smtp-login hidden>
+                            登录已失效，配置尚未保存。请在新标签页
+                            <a href="/login.html" target="_blank" rel="noopener" class="alert-link">重新登录管理员账号</a>，
+                            然后回到此页再次点击保存。
                         </div>
                         <div class="text-end">
                             <button type="submit" class="btn btn-primary">
@@ -18010,49 +18019,49 @@ function generateOutgoingFieldHtml(field, value) {
 // 保存外发配置
 async function saveOutgoingConfigs(event) {
     event.preventDefault();
-    
     const form = event.target;
-    const formData = new FormData(form);
-    const smtpPasswordConfigured = form.dataset.smtpPasswordConfigured === 'true';
-    const configs = {};
-    
-    // 收集表单数据（已配置 SMTP 密码且留空时不覆盖原密码）
-    for (let [key, value] of formData.entries()) {
-        if (key === 'smtp_password' && !value && smtpPasswordConfigured) {
-            continue;
-        }
-        configs[key] = value;
-    }
-    
+    const button = form.querySelector('button[type="submit"]');
+    if (button.disabled) return;
+    const loginNotice = form.querySelector('[data-smtp-login]');
+    loginNotice.hidden = true;
+    button.disabled = true;
+
     try {
-        // 逐个保存配置项
-        for (const [key, value] of Object.entries(configs)) {
-            const response = await fetch(`/system-settings/${key}`, {
-                method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${authToken}`
-                },
-                body: JSON.stringify({
-                    key: key,
-                    value: value,
-                    description: `SMTP配置 - ${key}`
-                })
-            });
-            
-            if (!response.ok) {
-                throw new Error(`保存${key}失败`);
-            }
+        // 允许在另一个标签页重新登录后手动重试，授权码只保留在当前表单。
+        const token = getAuthToken();
+        if (!token) {
+            loginNotice.hidden = false;
+            return;
         }
-        
-        showToast('外发配置保存成功', 'success');
-        
-        // 重新加载配置
+        const response = await fetch('/system-settings/smtp', {
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify(Object.fromEntries(new FormData(form)))
+        });
+        if (response.status === 401) {
+            loginNotice.hidden = false;
+            return;
+        }
+        if (response.status === 403) {
+            showToast('需要管理员权限才能保存 SMTP 配置', 'warning');
+            return;
+        }
+        if (!response.ok) {
+            const { detail } = await response.json().catch(() => ({}));
+            const message = typeof detail === 'string' ? detail : `请检查配置后重试（HTTP ${response.status}）`;
+            showToast('保存 SMTP 配置失败：' + message, 'danger');
+            return;
+        }
+        form.elements.smtp_password.value = '';
+        showToast('SMTP 配置已保存', 'success');
         await loadOutgoingConfigs();
-        
     } catch (error) {
-        console.error('保存外发配置失败:', error);
-        showToast('保存外发配置失败: ' + error.message, 'danger');
+        showToast('无法确认 SMTP 配置是否已保存，请检查网络后重试', 'danger');
+    } finally {
+        button.disabled = false;
     }
 }
 
