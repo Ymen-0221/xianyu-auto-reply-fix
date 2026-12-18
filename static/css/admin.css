@@ -3,6 +3,18 @@
    ================================ */
 
 /* 用户管理样式 */
+/* 为下拉箭头留出独立空间，防止组名与图标重叠。 */
+#user-management-section .form-select,
+#accessEditor .form-select {
+    padding-right: 2.5rem;
+    text-overflow: ellipsis;
+}
+
+#defaultAccessGroup,
+#accessFilter {
+    min-width: min(9rem, 100%);
+}
+
 .user-card {
     transition: transform 0.2s ease, box-shadow 0.2s ease;
     border: 1px solid var(--border-color);

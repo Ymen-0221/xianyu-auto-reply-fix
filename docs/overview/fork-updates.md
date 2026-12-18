@@ -30,6 +30,7 @@
 | 只读检查上游正式版 | auto_updater.py、reply_server.py、static/js/app.js、tests/test_advisory_security_fixes.py | 生产设置 `UPDATE_CHECK_UPSTREAM=GuDong2003/xianyu-auto-reply-fix`。检查同版、更高版、网络失败和无发布记录。检查时不写入版本目录，不把自有定制识别为待覆盖文件，禁止页面直接安装或重启。 |
 | SMTP 配置保存与重新登录 | static/js/app.js、reply_server.py、db_manager.py、tests/test_settings_logs_cookie_security.py | 仅管理员可一次保存七项配置，失败回滚。登录失效后在新标签页登录，回原表单手动重试。用临时数据库、Chromium 和模拟 SMTP 检查授权码不回显、留空保留、465 SSL 和中文发件人地址。保留旧单项接口。 |
 | 用户组、个人权限与注册默认组 | utils/access_control.py、db_manager.py、reply_server.py、XianyuAutoAsync.py、auto_*_task.py、utils/notification_dispatcher.py、static/index.html、static/js/app.js、static/js/user-permissions.js、tests/test_user_permissions.py | 验证默认组注册、既有用户迁移、组增删改、换组与个人例外、管理权限隔离、旧会话与外部授权、自动任务及浏览器。新增路由或后台任务时同步核对权限映射。 |
+| 用户组下拉框布局 | static/css/admin.css、tests/test_user_permissions.py | 加载实际合并样式，检查注册默认组、用户组筛选及权限弹窗的箭头留白。窄屏长组名不超出容器。 |
 
 ### 权限升级与回滚
 

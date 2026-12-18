@@ -175,6 +175,9 @@ class AccessTests(unittest.TestCase):
             page.route('**/*', route_handler)
             page.goto('http://access.test/')
             page.add_style_tag(path=static / 'lib/bootstrap/bootstrap.min.css')
+            from utils.static_assets import get_bundled_app_css
+            page.add_style_tag(content=get_bundled_app_css(static).content.decode('utf8'))
+            page.evaluate("document.querySelector('#user-management-section').classList.add('active')")
             page.add_script_tag(path=static / 'lib/bootstrap/bootstrap.bundle.min.js')
             page.add_script_tag(path=static / 'js/app.js')
             page.add_script_tag(path=static / 'js/user-permissions.js')
@@ -183,6 +186,21 @@ class AccessTests(unittest.TestCase):
                 showToast = () => {};
                 return await loadUsers();
             }"""))
+            for selector in ('#defaultAccessGroup', '#accessFilter'):
+                control = page.locator(selector)
+                self.assertGreaterEqual(control.evaluate("e => parseFloat(getComputedStyle(e).paddingRight)"), 36)
+                page.set_viewport_size({'width': 360, 'height': 780})
+                fits = control.evaluate("""e => {
+                    const longName = new Option('长用户组名称'.repeat(6), 'test', false, true);
+                    e.add(longName);
+                    const fits = e.offsetWidth <= e.parentElement.clientWidth &&
+                        getComputedStyle(e).textOverflow === 'ellipsis';
+                    longName.remove();
+                    e.selectedIndex = 0;
+                    return fits;
+                }""")
+                self.assertTrue(fits, selector)
+                page.set_viewport_size({'width': 1280, 'height': 800})
             page.click('#newAccessGroup')
             page.fill('#groupName', '浏览组')
             page.check('#perm-orders')
@@ -192,6 +210,8 @@ class AccessTests(unittest.TestCase):
             page.click('#saveAccessDefault')
             page.wait_for_function("() => document.querySelector('.group-title').textContent === '浏览组'")
             page.locator('[data-member]').click()
+            self.assertGreaterEqual(page.locator('#memberGroup').evaluate(
+                "e => parseFloat(getComputedStyle(e).paddingRight)"), 36)
             page.select_option('#memberGroup', label='浏览组')
             page.select_option('#perm-orders', value='deny')
             page.select_option('#perm-reply', value='allow')
