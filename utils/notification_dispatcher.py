@@ -559,6 +559,8 @@ async def dispatch_account_notifications(account_id: str, message: str, *, title
     from db_manager import db_manager
 
     try:
+        if not db_manager.access.for_cookie(account_id, 'notifications'):
+            return False
         notifications = db_manager.get_account_notifications(account_id)
     except Exception as exc:
         logger.warning(f"【{account_id}】获取通知配置失败: {_safe_str(exc)}")

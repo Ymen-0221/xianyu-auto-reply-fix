@@ -50,6 +50,8 @@ class AutoRelistService:
             return 'migration_retry'
 
     async def process(self, rule):
+        if not self.db.access.allows(rule['user_id'], 'publish'):
+            return 'skipped'
         event = self.store.event_for_item(rule['id'], rule['current_item_id'])
         if event:
             if event['state'] in {'publishing', 'unknown'}:

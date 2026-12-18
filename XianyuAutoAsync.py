@@ -3317,8 +3317,17 @@ class XianyuLive:
             except Exception as e:
                 logger.error(f"【{self.cookie_id}】队列监控异常: {self._safe_str(e)}")
 
+    def _feature_enabled(self, feature):
+        from db_manager import db_manager
+        user_id = getattr(self, 'user_id', None)
+        if user_id:
+            return db_manager.access.allows(user_id, feature)
+        return db_manager.access.for_cookie(self.cookie_id, feature)
+
     def is_auto_confirm_enabled(self) -> bool:
         """检查当前账号是否启用自动确认发货"""
+        if not self._feature_enabled('delivery'):
+            return False
         try:
             from db_manager import db_manager
             return db_manager.get_auto_confirm(self.cookie_id)
@@ -3328,6 +3337,8 @@ class XianyuLive:
 
     def is_auto_comment_enabled(self) -> bool:
         """检查当前账号是否启用自动好评"""
+        if not self._feature_enabled('orders'):
+            return False
         try:
             from db_manager import db_manager
             return db_manager.get_auto_comment(self.cookie_id)
@@ -3439,6 +3450,8 @@ class XianyuLive:
 
     def can_auto_delivery(self, order_id: str) -> bool:
         """检查是否可以进行自动发货（防重复发货）- 基于订单ID"""
+        if not self._feature_enabled('delivery'):
+            return False
         if not order_id:
             # 如果没有订单ID，则不进行冷却检查，允许发货
             return True
@@ -10658,6 +10671,8 @@ class XianyuLive:
 
     async def get_item_specific_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str = None) -> str:
         """获取指定商品回复内容"""
+        if not self._feature_enabled('reply'):
+            return None
         if not item_id:
             return None
 
@@ -10690,6 +10705,8 @@ class XianyuLive:
 
     async def get_default_reply(self, send_user_name: str, send_user_id: str, send_message: str, chat_id: str, item_id: str = None) -> str:
         """获取默认回复内容，支持变量替换和只回复一次功能"""
+        if not self._feature_enabled('reply'):
+            return None
         try:
             from db_manager import db_manager
 
@@ -10738,6 +10755,8 @@ class XianyuLive:
 
     async def get_keyword_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str = None) -> str:
         """获取关键词匹配回复（支持商品ID优先匹配和图片类型）"""
+        if not self._feature_enabled('reply'):
+            return None
         try:
             from db_manager import db_manager
 
@@ -10925,6 +10944,8 @@ class XianyuLive:
 
     async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str):
         """获取AI回复"""
+        if not self._feature_enabled('ai'):
+            return None
         try:
             if self._check_buyer_blacklist_for_action(
                 buyer_id=send_user_id,
@@ -17057,6 +17078,8 @@ class XianyuLive:
             'pause_minutes': 0,
             'notify_enabled': False,
         }
+        if not self._feature_enabled('filters'):
+            return empty_result
         try:
             from message_filter_service import message_filter_service
             result = message_filter_service.match_by_cookie(

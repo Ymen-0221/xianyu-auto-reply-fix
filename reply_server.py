@@ -31,6 +31,7 @@ configure_playwright_node()
 
 import cookie_manager
 from db_manager import db_manager
+from utils.access_control import FEATURES, MENUS, GroupInput, MemberInput, authorize
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
@@ -1095,7 +1096,7 @@ def generate_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
+def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security), request: Request = None) -> Optional[Dict[str, Any]]:
     """验证token并返回用户信息"""
     if not credentials:
         return None
@@ -1111,7 +1112,13 @@ def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(s
         del SESSION_TOKENS[token]
         return None
 
-    return token_data
+    profile = db_manager.access.profile(token_data['user_id'])
+    if not profile:
+        SESSION_TOKENS.pop(token, None)
+        return None
+    if request is not None:
+        authorize(request, profile)
+    return {**token_data, 'is_admin': profile['is_admin'], 'permissions': profile['permissions']}
 
 
 def verify_admin_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Dict[str, Any]:
@@ -1206,6 +1213,7 @@ def require_external_token(required_scope: Optional[str] = None):
         if required_scope and not token_has_scope(token_info, required_scope):
             raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
 
+        authorize(request, db_manager.access.profile(token_info['user_id']), external=True)
         return token_info
 
     return _dependency
@@ -1236,6 +1244,7 @@ def require_user_or_external_scope(required_scope: str):
                 raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
             if not token_has_scope(token_info, required_scope):
                 raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
+            authorize(request, db_manager.access.profile(token_info['user_id']), external=True)
             return {
                 'user_id': token_info['user_id'],
                 'username': token_info.get('username') or f"user_{token_info['user_id']}",
@@ -1245,7 +1254,7 @@ def require_user_or_external_scope(required_scope: str):
                 'external_scopes': token_info.get('scopes') or [],
             }
 
-        user_info = verify_token(credentials)
+        user_info = verify_token(credentials, request)
         if not user_info:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -2048,6 +2057,8 @@ def list_account_login_audit(page:int=1,page_size:int=50,success:Optional[bool]=
 async def verify(user_info: Optional[Dict[str, Any]] = Depends(verify_token)):
     if user_info:
         return {
+            "permissions": user_info['permissions'],
+            "menu_permissions": MENUS,
             "authenticated": True,
             "user_id": user_info['user_id'],
             "username": user_info['username'],
@@ -4942,6 +4953,10 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
         return []
 
     user_cookies = _get_user_cookies_map(current_user)
+
+    if 'accounts' not in current_user['permissions']:
+        return [{'id': cid, 'remark': '', 'enabled': cookie_manager.manager.get_cookie_status(cid)}
+                for cid in user_cookies]
 
     result = []
     for cookie_id, cookie_value in user_cookies.items():
@@ -11146,6 +11161,11 @@ async def _publish_product_to_account(
         return current_stage
 
     try:
+        keys = ['publish']
+        if current_user.get('auth_type') == 'external_token':
+            keys.append('external')
+        if not db_manager.access.allows(current_user['user_id'], *keys):
+            raise HTTPException(403, '商品发布权限已关闭')
         cleaned_account_id = _ensure_cookie_access(account_id, current_user)
         cookies_map = _get_user_cookies_map(current_user)
         cookies_str = str(cookies_map.get(cleaned_account_id) or '').strip()
@@ -12868,6 +12888,33 @@ def get_user_setting(key: str, current_user: Dict[str, Any] = Depends(get_curren
 
 # ------------------------- 管理员专用接口 -------------------------
 
+@app.post('/admin/permission-groups')
+def add_permission_group(data: GroupInput, admin=Depends(require_admin)):
+    return {'id': db_manager.access.save_group(data)}
+
+
+@app.put('/admin/permission-groups/{group_id}')
+def edit_permission_group(group_id: int, data: GroupInput, admin=Depends(require_admin)):
+    return {'id': db_manager.access.save_group(data, group_id)}
+
+
+@app.put('/admin/permission-groups/{group_id}/default')
+def set_registration_group(group_id: int, admin=Depends(require_admin)):
+    db_manager.access.make_default(group_id)
+    return {'success': True}
+
+
+@app.delete('/admin/permission-groups/{group_id}')
+def delete_permission_group(group_id: int, admin=Depends(require_admin)):
+    db_manager.access.delete_group(group_id)
+    return {'success': True}
+
+
+@app.put('/admin/users/{user_id}/permissions')
+def edit_user_permissions(user_id: int, data: MemberInput, admin=Depends(require_admin)):
+    return db_manager.access.set_member(user_id, data)
+
+
 @app.get('/admin/users')
 def get_all_users(admin_user: Dict[str, Any] = Depends(require_admin)):
     """获取所有用户信息（管理员专用）"""
@@ -12879,6 +12926,7 @@ def get_all_users(admin_user: Dict[str, Any] = Depends(require_admin)):
         # 为每个用户添加统计信息
         for user in users:
             user_id = user['id']
+            user.update(db_manager.access.profile(user_id) or {})
             # 统计用户的Cookie数量
             user_cookies = db_manager.get_all_cookies(user_id)
             user['cookie_count'] = len(user_cookies)
@@ -12892,7 +12940,8 @@ def get_all_users(admin_user: Dict[str, Any] = Depends(require_admin)):
                 del user['password_hash']
 
         log_with_user('info', f"返回用户信息，共 {len(users)} 个用户", admin_user)
-        return {"users": users}
+        return {"users": users, "groups": db_manager.access.groups(), "features": FEATURES,
+                "current_user_id": admin_user['user_id']}
     except Exception as e:
         log_with_user('error', f"获取用户信息失败: {str(e)}", admin_user)
         raise HTTPException(status_code=500, detail=str(e))
@@ -15122,6 +15171,8 @@ def stream_user_orders(current_user: Dict[str, Any] = Depends(get_current_user))
             while True:
                 try:
                     event = subscriber.get(timeout=25)
+                    if not db_manager.access.allows(user_id, 'orders'):
+                        return
                     yield format_sse_event(event.get('type', 'message'), event)
                 except queue.Empty:
                     yield format_sse_event('ping', {'type': 'ping', 'timestamp': int(time.time() * 1000)})
@@ -15775,6 +15826,8 @@ def stream_chat_messages(current_user: Dict[str, Any] = Depends(get_current_user
             while True:
                 try:
                     event = subscriber.get(timeout=25)
+                    if not db_manager.access.allows(user_id, 'chat'):
+                        return
                     yield format_sse_event(event.get('type', 'chat.message'), event)
                 except queue.Empty:
                     yield format_sse_event('ping', {'type': 'ping', 'timestamp': int(time.time() * 1000)})
@@ -18468,6 +18521,8 @@ async def scheduled_task_checker():
             for task in due_tasks:
                 try:
                     account_id = task['account_id']
+                    if not db_manager.access.for_cookie(account_id, 'items'):
+                        continue
                     task_id = task['id']
                     task_type = task['task_type']
 

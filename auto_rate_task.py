@@ -148,6 +148,8 @@ async def run_auto_rate_batch(
     all_cookies = db_manager.get_all_cookies()
     for cookie_id in list(all_cookies.keys()):
         try:
+            if not db_manager.access.for_cookie(cookie_id, 'orders'):
+                continue
             if not db_manager.get_auto_comment(cookie_id):
                 continue
             stats["accounts"] += 1

@@ -1125,6 +1125,9 @@ Cookie数量: {cookie_count}
 
             # 执行数据库迁移
             self._migrate_database(cursor)
+            from utils.access_control import initialize_access, AccessControl
+            initialize_access(cursor)
+            self.access = AccessControl(self)
 
             self.conn.commit()
             logger.info("数据库初始化完成")
