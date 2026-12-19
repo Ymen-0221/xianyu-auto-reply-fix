@@ -69,7 +69,6 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
     async def test_debounce_keeps_order_sends_only_once(self):
         for message in ('要深蓝色','大号','还有货吗'):
             row = self.add(message,visible=False)
-            memory.visible_incoming(self.db,row,'acc',str(row))
             await self.live._schedule_debounced_reply('c',{},'ws','模拟','buyer',message,'i','time',
                                                        dedupe_message_id=str(row),chat_row_id=row)
             await asyncio.sleep(0)
@@ -84,6 +83,55 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         await self.process('能便宜吗')
         self.assertEqual(self.prompt().count('模拟回复'),1)
         self.assertIn('深蓝色',self.prompt())
+
+    async def test_slow_first_filter_and_replayed_platform_message(self):
+        first = self.add('大号蓝色',visible=False)
+        last = self.add('能发货吗',visible=False)
+
+        async def schedule(row, text, uid):
+            await self.live._schedule_debounced_reply(
+                'c',{},'ws','模拟','buyer',text,'i','time',dedupe_message_id=uid,chat_row_id=row)
+
+        await schedule(last, '能发货吗', 'second')
+        await schedule(first, '大号蓝色', 'first')
+        await asyncio.gather(*list(self.live.background_tasks))
+        self.assertIn('大号蓝色\n能发货吗', self.prompt())
+        self.assertFalse(self.live.pending_message_ids)
+        self.live.processed_message_ids.clear()
+        replay = self.add('大号蓝色',visible=False)
+        await schedule(replay, '大号蓝色', 'first')
+        await asyncio.gather(*list(self.live.background_tasks))
+        self.model.assert_called_once()
+        self.live.send_msg.assert_awaited_once()
+        await self.process('还有吗')
+        self.assertEqual(self.prompt().count('大号蓝色'), 1)
+
+    async def test_auto_echo_is_separate_from_manual_and_unmarked_on_failure(self):
+        from chat_event_hub import SelfSendDedup, self_send_dedup
+        key = ('acc','c','seller','模拟回复')
+        auto = SelfSendDedup()
+        with patch('chat_event_hub.auto_send_dedup', auto):
+            await self.process('第一次')
+            self.assertFalse(self_send_dedup.consume(*key))
+            self.assertFalse(auto.consume('acc','other','seller',key[-1]))
+            self.assertTrue(auto.consume(*key))
+            self.assertFalse(auto.consume(*key))
+            self.live.send_msg.return_value = False
+            await self.process('失败')
+            self.assertFalse(auto.consume(*key))
+            self.live.send_msg.side_effect = OSError('synthetic')
+            await self.process('异常')
+            self.assertFalse(auto.consume(*key))
+
+    async def test_transfer_invalidates_preview_in_the_same_second(self):
+        import time
+        self.add('归属变更之前')
+        with patch('utils.ai_memory.time.time', return_value=int(time.time())+0.95):
+            memory.preview(self.db, 'acc', 'c', {'current':'转移前'})
+            with self.db.conn:
+                self.db.conn.execute("UPDATE cookies SET user_id=user_id+1 WHERE id='acc'")
+            self.assertIsNone(memory.preview(self.db, 'acc','c'))
+            self.assertGreater(memory.boundary(self.db, 'acc','c')[0], 0)
 
     async def test_transcript_scope_source_order_and_redaction(self):
         self.add('苹果手机')

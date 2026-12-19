@@ -49,6 +49,8 @@ def initialize(cursor):
             if col not in known:
                 cursor.execute(f'ALTER TABLE {table} ADD COLUMN {col} {spec}')
     cursor.execute('''CREATE INDEX IF NOT EXISTS idx_ai_chat_seq ON chat_messages(cookie_id,chat_id,id)''')
+    cursor.execute('''CREATE INDEX IF NOT EXISTS idx_ai_chat_platform
+        ON chat_messages(cookie_id,chat_id,platform_id) WHERE platform_id IS NOT NULL''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS ai_memory_reset (
         cookie_id TEXT, chat_id TEXT, last_id INTEGER NOT NULL,
         cleared_at REAL NOT NULL, PRIMARY KEY(cookie_id,chat_id))''')
@@ -112,11 +114,11 @@ def preview(db, account, chat, snapshot=None):
             cache.popitem(last=False)
         if snapshot is not None:
             cache.pop(key, None)
-            cache[key] = now, snapshot
+            cache[key] = now, snapshot, boundary(db,*key)
             if len(cache) > 128:
                 cache.popitem(last=False)
         entry = cache.get(key)
-        if entry and entry[0] > boundary(db,*key)[1]:
+        if entry and entry[2] == boundary(db,*key):
             return entry[1]
         return None
 
@@ -250,11 +252,27 @@ def chat_history(db, account, chat, buyer, item, opts, start, stop, remote=()):
 
 
 def visible_incoming(db, row_id, account, platform_id):
+    """Only one incoming row per platform message may enter a conversation, even after restart."""
     if not row_id:
-        return
+        return True
+    uid = str(platform_id).strip() if platform_id else None
     with db.lock, db.conn:
-        db.conn.execute('UPDATE chat_messages SET ai_visible=1, platform_id=? WHERE id=? AND cookie_id=?',
-                        (str(platform_id) if platform_id else None, row_id, account))
+        if uid:
+            current = db.conn.execute(
+                'SELECT chat_id FROM chat_messages WHERE cookie_id=? AND id=?',
+                (account, row_id)).fetchone()
+            if not current:
+                return False
+            duplicate = db.conn.execute(
+                'SELECT 1 FROM chat_messages WHERE cookie_id=? AND chat_id IN (?,?) '
+                'AND platform_id=? AND ai_visible=1 AND id<>? LIMIT 1',
+                (*scope(account,current[0]), uid, row_id)).fetchone()
+            if duplicate:
+                return False
+        changed = db.conn.execute(
+            'UPDATE chat_messages SET ai_visible=1, platform_id=? WHERE id=? AND cookie_id=?',
+            (uid, row_id, account))
+        return changed.rowcount == 1
 
 
 def effective_item(db, account, chat, buyer, item):

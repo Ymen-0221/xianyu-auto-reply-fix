@@ -32,14 +32,14 @@
 | 用户组、个人权限与注册默认组 | utils/access_control.py、db_manager.py、reply_server.py、XianyuAutoAsync.py、auto_*_task.py、utils/notification_dispatcher.py、static/index.html、static/js/app.js、static/js/user-permissions.js、tests/test_user_permissions.py | 验证默认组注册、既有用户迁移、组增删改、换组与个人例外、管理权限隔离、旧会话与外部授权、自动任务及浏览器。新增路由或后台任务时同步核对权限映射。 |
 | 用户组下拉框布局 | static/css/admin.css、tests/test_user_permissions.py | 加载实际合并样式，检查注册默认组、用户组筛选及权限弹窗的箭头留白。窄屏长组名不超出容器。 |
 | 注册验证码收件提醒 | static/register.html | 在桌面和手机上模拟发送注册验证码，确认输入框下方的垃圾邮件箱提示在发送前、倒计时中和允许重发后都可见。 |
-| AI 会话记忆与多轮测试 | utils/ai_memory.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、utils/access_control.py、static/index.html、static/js/ai-memory.js、static/js/app.js、tests/test_ai_memory.py、tests/test_ai_reply_engine.py、tests/test_user_permissions.py | 用临时数据库与模拟模型验证连发、人工和规则回复、截断与摘要、商品隔离、清除、权限、过期请求、发送失败和补查降级。浏览器检查配置保存、连续测试和上下文预览。 |
+| AI 会话记忆与多轮测试 | utils/ai_memory.py、chat_event_hub.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、utils/access_control.py、static/index.html、static/js/ai-memory.js、static/js/app.js、tests/test_ai_memory.py、tests/test_ai_reply_engine.py、tests/test_user_permissions.py | 用临时数据库与模拟模型验证连发、乱序与平台重发、自动回复回推、人工和规则回复、截断与摘要、商品隔离、清除、权限、过期请求、发送失败和补查降级。浏览器检查配置保存、连续测试和上下文预览。 |
 
 ### AI 对话记忆升级与回滚
 
-- 每个闲鱼账号在「账号管理 → AI → 对话记忆」独立设置。默认保留近期 40 条文本，总计约 12000 字符，长消息截短。更早的内容按说话人和主题提取近期原句，不额外调用模型。合并同一轮连续提问，保留末句原有的规则匹配优先级。自定义等待秒数作用于该账号启用 AI 时的自动回复等待阶段。
+- 每个闲鱼账号在「账号管理 → AI → 对话记忆」独立设置。默认保留近期 40 条文本，总计约 12000 字符，长消息截短。更早的内容按说话人和主题提取近期原句，不额外调用模型。合并同一轮连续提问，保留末句原有的规则匹配优先级。自定义等待秒数作用于该账号启用 AI 时的自动回复等待阶段。按平台消息 ID 过滤重复推送，自动回复发出后 10 秒内按账号、会话、发送者和文本匹配一次回推，避免误触人工暂停。
 - 仅使用本账号当前会话的聊天记录，默认按商品分开。启用后人工、规则与已发送 AI 消息中的文本可能发送给账号配置的模型。常见联系方式和凭据按规则遮盖，无法保证识别全部隐私。模型请求按时间和条数限制保留在内存中，只预览对话部分，不展示密钥和系统提示词。预览和清除需要账号归属、AI 和在线客服权限。清除仅设置会话边界，不删除聊天原文，已清除会话不再向前补查。
 - 本地不足时可选择补查一页更早的闲鱼文本，默认关闭。只接受时间、商品和参与者可核实的消息。补查受在线客服权限、人工与规则回复开关限制，3 秒超时回退。测试弹窗仅使用本次测试传入的对话，不写入正式历史。
-- 首次启动自动新增 ai_reply_settings.memory_json、chat_messages.ai_visible 和 platform_id、会话索引、ai_memory_reset 表以及账号解绑和转移时的记忆隔离触发器。仅增加字段和表，不从旧 AI 草稿回填。发布前记录版本、备份并检查 SQLite。回滚可保留新字段和表，旧版本会忽略记忆清除边界和隔离策略，需先暂停受影响账号的 AI 回复，确认后再启用。不要覆盖新增聊天数据。
+- 首次启动自动新增 ai_reply_settings.memory_json、chat_messages.ai_visible 和 platform_id、会话和平台消息索引、ai_memory_reset 表以及账号解绑和转移时的记忆隔离触发器。仅增加字段和表，不从旧 AI 草稿回填。发布前记录版本、备份并检查 SQLite。回滚可保留新字段和表，旧版本会忽略记忆清除边界和隔离策略，需先暂停受影响账号的 AI 回复，确认后再启用。不要覆盖新增聊天数据。
 
 
 ### 权限升级与回滚

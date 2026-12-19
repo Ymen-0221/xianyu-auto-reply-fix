@@ -17176,8 +17176,10 @@ class XianyuLive:
         if not await self._reserve_message_reply(message_id):
             return
 
-        if allow_ai:
-            ai_memory.visible_incoming(db_manager,chat_row_id,self.cookie_id,dedupe_message_id)
+        if allow_ai and not ai_memory.visible_incoming(
+                db_manager, chat_row_id, self.cookie_id, dedupe_message_id):
+            await self._finalize_message_reply(message_id)
+            return
         opts_db = db_manager.get_ai_reply_settings(self.cookie_id)
         opts = ai_memory.options(opts_db.get('memory'))
         delay = opts['delay'] if opts_db.get('ai_enabled') else None
@@ -17192,10 +17194,20 @@ class XianyuLive:
             # 只取消等待中的任务，已发起的模型请求另行检查新消息。
             if chat_id in self.message_debounce_tasks:
                 previous = self.message_debounce_tasks[chat_id]
+                previous_row = previous.get('row_id')
                 if previous.get('batch_key') == batch_key:
-                    batch = previous.get('batch',[])
+                    batch = previous.get('batch', [])
+                if previous_row and chat_row_id and chat_row_id < previous_row:
+                    # 先入库的消息可能较晚完成异步检查。保留最新消息的规则和计时器。
+                    if allow_ai and batch:
+                        batch.append((chat_row_id, send_message))
+                        batch.sort(key=lambda part: part[0] or 0)
+                        del batch[:-100]
+                    await self._finalize_message_reply(message_id)
+                    return
                 old_task = previous.get('task')
                 if old_task and not old_task.done():
+                    await self._finalize_message_reply(previous['last_message']['message_id'])
                     old_task.cancel()
                     logger.warning(f"【{self.cookie_id}】取消chat_id {chat_id} 的旧防抖任务")
 
@@ -17205,7 +17217,7 @@ class XianyuLive:
                 batch = []
             current_timer = time.time()
             self.message_debounce_tasks[chat_id] = {
-                'batch_key':batch_key, 'batch':batch,
+                'batch_key':batch_key, 'batch':batch, 'row_id':chat_row_id,
                 'last_message': {
                     'message_id': message_id,
                     'message_data': message_data,
@@ -17442,8 +17454,16 @@ class XianyuLive:
                         logger.error(f"[{msg_time}] 【{reply_source}图片发送失败】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id})")
                 else:
                     # 普通文本消息
-                    sent = await self.send_msg(websocket, chat_id, send_user_id, reply)
+                    from chat_event_hub import auto_send_dedup
+                    echo_key = (self.cookie_id, chat_id, self.myid, reply)
+                    auto_send_dedup.mark(*echo_key)
+                    try:
+                        sent = await self.send_msg(websocket, chat_id, send_user_id, reply)
+                    except (Exception, asyncio.CancelledError):
+                        auto_send_dedup.consume(*echo_key)
+                        raise
                     if sent is False:
+                        auto_send_dedup.consume(*echo_key)
                         return
                     # 记录发出的消息
                     msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -17994,7 +18014,9 @@ class XianyuLive:
                 # Web /api/chat/send 已经做过落库+publish，如果命中去重标记
                 # 说明这是闲鱼对同一条消息的回推，直接跳过避免前端看到两条。
                 try:
-                    from chat_event_hub import self_send_dedup
+                    from chat_event_hub import auto_send_dedup, self_send_dedup
+                    if auto_send_dedup.consume(self.cookie_id, chat_id, str(self.myid), send_message):
+                        return
                     if self_send_dedup.consume(self.cookie_id, chat_id, str(self.myid), send_message):
                         pause_manager.pause_after_manual_reply(chat_id,self.cookie_id,item_id=item_id)
                         logger.info(f"【{self.cookie_id}】[{msg_id}] ⏹️ 处理结束（Web 自发回推已去重）")

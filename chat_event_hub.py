@@ -105,6 +105,8 @@ class SelfSendDedup:
 
 
 self_send_dedup = SelfSendDedup()
+# 自动回复的回推不代表人工接管，和在线客服的手动发送分开去重。
+auto_send_dedup = SelfSendDedup(ttl_seconds=10)
 
 
 def publish_chat_message(cookie_id: str, message_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
