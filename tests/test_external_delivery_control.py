@@ -423,6 +423,31 @@ class ExternalDeliveryControlTests(unittest.TestCase):
         info = resp.json()['token_info']
         return info['id'], info['token']
 
+    def test_sku_payment_to_websocket_and_finalize(self):
+        from utils import sku_delivery as sku
+        item = 'sku-item-auto'
+        codes = ['mock-month','mock-year']
+        self._seed_order('sku-000',item,'同名商品')
+        rows = []
+        for value,code in zip(['月卡','年卡'],codes):
+            card_id = self.db.create_card(name=code,card_type='data',data_content=code+'\nspare',user_id=self.admin_user_id)
+            rows.append(sku.Mapping(specs=sku.pairs('套餐类型',value),card_id=card_id))
+        sku.save(self.db,(self.admin_user_id,self.cookie_id,item),sku.Config(active=True,version=0,rows=rows))
+        live = self._create_live_instance()
+        for n,value in enumerate(['月卡','年卡','季卡']):
+            order = f'sku-{n+1:03}'
+            self._seed_order(order,item,'同名商品')
+            live.fetch_order_detail_info=mock.AsyncMock(return_value={
+                'order_id':order,'spec_name':'套餐类型','spec_value':value,'quantity':'1'})
+            sent = self.manager_loop_runner.run_coro(live._handle_simple_message_auto_delivery(
+                live.ws,order,item,'buyer_15201','chat_15201','2026-12-16 18:30:00','mock-message'))
+            self.assertEqual(bool(sent),n<2)
+            self.assertEqual(live.ws.sent_texts,codes[:n+1])
+            self.assertEqual(live._confirm_calls,min(n+1,2))
+        for row in rows:
+            self.assertEqual(self.db.get_card_by_id(row.card_id,self.admin_user_id)['data_content'],'spare')
+        self.assertEqual(len(self.api_server.requests),0)
+
     def test_external_only_blocks_auto_and_manual_without_fallback(self):
         """external_only 命中后绝不回退普通规则：付款静默跳过不告警、后台手动严格拦截、外部授权可正常发货。"""
         order_id = '520000000001'

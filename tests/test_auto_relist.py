@@ -5,6 +5,7 @@ from unittest import mock
 from support import IsolatedDatabaseMixin
 from auto_relist_task import AutoRelistService
 from utils.relist_store import RelistStore
+from utils import sku_delivery as sku
 
 
 class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
@@ -12,7 +13,7 @@ class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.owner = self.db.get_user_by_username('admin')['id']
         self.db.save_cookie('a', 'synthetic-cookie', self.owner)
         with self.db.conn:
-            for table in ('auto_relist_events','auto_relist_rules','publish_logs','delivery_logs','orders','item_info',
+            for table in ('sku_alerts','sku_delivery','sku_catalog','auto_relist_events','auto_relist_rules','publish_logs','delivery_logs','orders','item_info',
                           'keywords','item_replay','delivery_rules','cards','product_materials'):
                 self.db.conn.execute(f'DELETE FROM {table}')
             self.db.conn.execute("INSERT INTO item_info (cookie_id,item_id,item_title,ai_prompt) VALUES ('a','old','Synthetic item','Keep instructions')")
@@ -49,6 +50,44 @@ class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.db.conn.execute("SELECT reply FROM keywords WHERE cookie_id='a' AND item_id='new'").fetchone()[0],'reply')
             self.assertEqual(self.db.conn.execute("SELECT delivery_count FROM delivery_rules WHERE keyword='new'").fetchone()[0],2)
         await self.run_rule()
+        self.publish.assert_awaited_once()
+
+    def strict_setup(self):
+        with self.db.conn:
+            second=self.db.conn.execute("INSERT INTO cards (name,type,data_content,user_id) VALUES ('Second','data','stock',?)",
+                                        (self.owner,)).lastrowid
+        rows=[sku.Mapping(specs=sku.pairs('套餐',name),card_id=card,threshold=limit,trigger=mode)
+              for name,card,limit,mode in [('月',self.card_id,0,'auto'),('年',second,8,'manual_only')]]
+        return sku.save(self.db,(self.owner,'a','old'),sku.Config(active=True,version=0,rows=rows))
+
+    async def test_strict_relist_migrates_all_bindings_without_legacy_fallback(self):
+        expected=self.strict_setup()
+        sku.check_stock(self.db)
+        self.assertEqual(await self.run_rule(),'completed')
+        self.assertEqual(sku.load(self.db,(self.owner,'a','new')),expected)
+        self.assertTrue(self.db.get_item_multi_spec_status('a','new'))
+        self.assertEqual(self.db.conn.execute('SELECT count(*) FROM delivery_rules').fetchone()[0],0)
+        sku.check_stock(self.db)
+        self.assertEqual(self.db.conn.execute("SELECT item FROM sku_alerts WHERE kind='stock'").fetchall(),[('new',)])
+        self.publish.assert_awaited_once()
+
+    async def test_strict_relist_checks_all_stock_before_publishing(self):
+        cfg=self.strict_setup()
+        with self.db.conn:
+            self.db.conn.execute("UPDATE cards SET data_content='' WHERE id=?",(cfg.rows[1].card_id,))
+        self.assertEqual(await self.run_rule(),'paused')
+        self.snapshot.assert_not_awaited()
+        self.publish.assert_not_awaited()
+
+    async def test_strict_relist_leaves_conflicting_target_untouched(self):
+        cfg=self.strict_setup()
+        with self.db.conn:
+            self.db.conn.execute("INSERT INTO item_info(cookie_id,item_id,item_title) VALUES ('a','new','target')")
+        target=(self.owner,'a','new')
+        saved=sku.save(self.db,target,sku.Config(active=True,version=0,rows=[cfg.rows[0]]))
+        self.assertEqual(await self.run_rule(),'migration_retry')
+        self.assertEqual(sku.load(self.db,target),saved)
+        self.assertEqual(self.store.rule(self.rule_id)['current_item_id'],'old')
         self.publish.assert_awaited_once()
 
     async def test_old_product_still_on_sale_does_not_publish(self):

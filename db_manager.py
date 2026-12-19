@@ -1218,6 +1218,8 @@ Cookie数量: {cookie_count}
             from utils.ai_pause import initialize_ai_pause_schema
             initialize_ai_pause_schema(cursor)
             ai_memory.initialize(cursor)
+            from utils import sku_delivery
+            sku_delivery.initialize(cursor)
 
             # 迁移notification_templates表以支持新的模板类型
             self._migrate_notification_templates(cursor)
@@ -4256,7 +4258,8 @@ Cookie数量: {cookie_count}
                         'cookies', 'keywords', 'cookie_status', 'cards',
                         'delivery_rules', 'default_replies', 'notification_channels',
                         'message_notifications', 'system_settings', 'item_info',
-                        'ai_reply_settings', 'ai_conversations', 'ai_item_cache'
+                        'ai_reply_settings', 'ai_conversations', 'ai_item_cache',
+                        'sku_delivery', 'sku_catalog', 'sku_alerts'
                     ]
 
                     for table in tables:
@@ -4316,6 +4319,9 @@ Cookie数量: {cookie_count}
         'ai_reply_settings',
         'ai_conversations',
         'ai_item_cache',
+        'sku_delivery',
+        'sku_catalog',
+        'sku_alerts',
     )
     _COOKIE_SECRET_COLUMNS = ('value', 'password', 'proxy_pass')
 
@@ -4526,6 +4532,16 @@ Cookie数量: {cookie_count}
                 self._execute_sql(cursor, "BEGIN TRANSACTION")
 
                 if user_id is not None:
+                    # 用户备份不含卡券，不允许通过导入文件指定卡券 ID。
+                    # 账号重建触发清理前，只保留本库同一用户、同一账号的现有绑定。
+                    retained_sku = {}
+                    for table in ('sku_delivery', 'sku_catalog', 'sku_alerts'):
+                        retained_sku[table] = [
+                            row for row in cursor.execute(
+                                f'SELECT s.* FROM "{table}" s JOIN cookies c ON s.account=c.id AND s.owner=c.user_id WHERE s.owner=?',
+                                (user_id,),
+                            ) if row[1] in user_import_cookie_ids
+                        ]
                     # 用户级导入：只清空该用户的数据
                     self._execute_sql(cursor, "SELECT id FROM cookies WHERE user_id = ?", (user_id,))
                     user_cookie_ids = [row[0] for row in cursor.fetchall()]
@@ -4547,7 +4563,8 @@ Cookie数量: {cookie_count}
                     tables = [
                         'message_notifications', 'notification_channels', 'default_replies',
                         'delivery_rules', 'cards', 'item_info', 'cookie_status', 'keywords',
-                        'ai_conversations', 'ai_reply_settings', 'ai_item_cache', 'cookies'
+                        'ai_conversations', 'ai_reply_settings', 'ai_item_cache',
+                        'sku_alerts', 'sku_catalog', 'sku_delivery', 'cookies'
                     ]
 
                     for table in tables:
@@ -4571,6 +4588,15 @@ Cookie数量: {cookie_count}
                         f'INSERT INTO "{table_name}" ({quoted_columns}) VALUES ({placeholders})',
                         rows,
                     )
+
+                if user_id is not None:
+                    for table, saved in retained_sku.items():
+                        if saved:
+                            marks = ','.join('?' for _ in saved[0])
+                            cursor.executemany(f'INSERT INTO "{table}" VALUES ({marks})', saved)
+                    cursor.execute('''UPDATE item_info SET is_multi_spec=1 WHERE EXISTS (
+                        SELECT 1 FROM sku_delivery s WHERE s.owner=? AND s.account=item_info.cookie_id
+                        AND s.item=item_info.item_id AND s.active=1)''', (user_id,))
 
                 # 提交事务
                 self.conn.commit()

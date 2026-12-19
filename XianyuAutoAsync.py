@@ -43,7 +43,7 @@ from utils.notification_dispatcher import (
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
 from utils.ai_item_context import build_ai_item_info
-from utils import ai_memory
+from utils import ai_memory, sku_delivery
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
 
@@ -6077,14 +6077,16 @@ class XianyuLive:
                         channel='auto',
                         rule_meta=delivery_rule_meta
                     )
-                    await self.send_delivery_failure_notification(
-                        send_user_name="买家",
-                        send_user_id=user_id,
-                        item_id=item_id,
-                        error_message="未找到匹配的发货规则或获取发货内容失败",
-                        chat_id=chat_id,
-                        order_id=order_id
-                    )
+                    # SKU 拦截已加入按订单去重的提醒队列。
+                    if delivery_error_code != 'SKU_BLOCKED':
+                        await self.send_delivery_failure_notification(
+                            send_user_name="买家",
+                            send_user_id=user_id,
+                            item_id=item_id,
+                            error_message="未找到匹配的发货规则或获取发货内容失败",
+                            chat_id=chat_id,
+                            order_id=order_id
+                        )
             finally:
                 await lock_ctx.__aexit__(None, None, None)
 
@@ -6472,6 +6474,7 @@ class XianyuLive:
                     successful_send_count = 0
                     deferred_or_pending_count = 0
                     last_delivery_error = None
+                    sku_alert_queued = False
                     prepared_units = []
 
                     for i in range(quantity_to_send):
@@ -6609,6 +6612,7 @@ class XianyuLive:
                                     break
                                 failure_reason = delivery_error or f"第 {unit_index}/{quantity_to_send} 个卡券内容获取失败"
                                 last_delivery_error = failure_reason
+                                sku_alert_queued = delivery_error_code == 'SKU_BLOCKED'
                                 self._record_delivery_log(
                                     order_id=order_id,
                                     item_id=item_id,
@@ -6891,7 +6895,8 @@ class XianyuLive:
                             reason=last_delivery_error or "未找到匹配的发货规则或获取发货内容失败",
                             channel='auto'
                         )
-                        await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, last_delivery_error or "未找到匹配的发货规则或获取发货内容失败", chat_id, order_id=order_id)
+                        if not sku_alert_queued:
+                            await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, last_delivery_error or "未找到匹配的发货规则或获取发货内容失败", chat_id, order_id=order_id)
 
                 except Exception as e:
                     self._record_delivery_log(
@@ -10078,6 +10083,7 @@ class XianyuLive:
         page = None
         acquired = False
         force_reset = False
+        captures = []
         try:
             page = await self._acquire_detail_page()
             acquired = True
@@ -10085,6 +10091,12 @@ class XianyuLive:
             item_url = f"https://h5.m.goofish.com/item?id={item_id}"
             logger.info(f"访问移动版商品页面: {item_url}")
 
+            # 复用正常商品同步的详情响应，不额外向平台请求。
+            def capture(response):
+                if len(captures)<8 and 'detail' in response.url.lower():
+                    captures.append(asyncio.create_task(sku_delivery.capture_response(response,item_id)))
+            if hasattr(page,'on'):
+                page.on('response',capture)
             # 闲鱼页面有持续后台请求，networkidle 几乎永远等不到；用 domcontentloaded
             await page.goto(item_url, wait_until='domcontentloaded', timeout=20000)
             # 详情页是 JS 渲染，轮询等 body 出现内容（最多 10s），避免共享上下文里渲染慢导致空 body
@@ -10165,6 +10177,18 @@ class XianyuLive:
             return ""
         finally:
             if acquired:
+                try:
+                    if hasattr(page,'remove_listener'):
+                        page.remove_listener('response',capture)
+                    if captures:
+                        from db_manager import db_manager
+                        done,pending = await asyncio.wait(captures,timeout=0.35)
+                        for task in pending:
+                            task.cancel()
+                        rows = max((t.result() for t in done if not t.cancelled()),key=len,default=[])
+                        sku_delivery.remember(db_manager,self.cookie_id,item_id,rows)
+                except Exception:
+                    logger.debug('本次详情同步未更新 SKU 列表')
                 await self._release_detail_page(page, force_reset=force_reset)
             elif page is not None:
                 try:
@@ -10193,6 +10217,12 @@ class XianyuLive:
                 if not item_id or item_id.startswith('auto_'):
                     continue
 
+                try:
+                    sku_rows = sku_delivery.collect_payload(item,item_id,trusted=True)
+                    if sku_rows:
+                        sku_delivery.remember(db_manager,self.cookie_id,item_id,sku_rows)
+                except Exception:
+                    logger.debug('本次商品列表同步未更新 SKU 缓存')
                 # 构造商品详情数据
                 item_detail = {
                     'title': item.get('title', ''),
@@ -12574,14 +12604,43 @@ class XianyuLive:
                         error_code='ORDER_NEEDS_REVIEW',
                     )
 
+            sku_scope = (getattr(self,'user_id',None),self.cookie_id,str(item_id or ''))
+            use_sku = sku_delivery.active(db_manager,sku_scope)
+            initial_order = db_manager.get_order_by_id(order_id) if order_id else None
+            capture_scope = sku_scope
+
+            def blocked_sku(reason):
+                try:
+                    sku_delivery.block(db_manager,capture_scope,order_id,reason)
+                except Exception:
+                    logger.warning('SKU 拦截提醒暂时无法入库，保留拦截结果')
+                return build_result(False,error='SKU 严格匹配已拦截 · '+reason,
+                                    match_mode_value='blocked_sku',error_code='SKU_BLOCKED')
+
+            def conflicts_with_sku_order(data):
+                nonlocal capture_scope
+                if not isinstance(data,dict):
+                    return False
+                different = any(data.get(key) and str(data[key])!=str(expected)
+                                for key,expected in [('cookie_id',self.cookie_id),('item_id',item_id),('order_id',order_id)])
+                if not different or use_sku:
+                    return different
+                actual_scope = (*sku_scope[:2],str(data.get('item_id') or ''))
+                if sku_delivery.active(db_manager,actual_scope):
+                    capture_scope = actual_scope
+                    return True
+                return False
+
+            if conflicts_with_sku_order(initial_order):
+                return blocked_sku('订单与商品或账号不一致')
             logger.info(f"开始自动发货检查: 商品ID={item_id}")
 
             # 获取商品详细信息
             item_info = None
             search_text = item_title  # 默认使用传入的标题
 
-            if item_id and item_id != "未知商品":
-                # 直接从数据库获取商品信息（发货时不再调用API）
+            if not use_sku and item_id and item_id != "未知商品":
+                # 普通规则需要商品搜索文本，严格匹配只用商品 ID 和订单规格。
                 try:
                     logger.info(f"从数据库获取商品信息: {item_id}")
                     db_item_info = db_manager.get_item_info(self.cookie_id, item_id)
@@ -12637,9 +12696,10 @@ class XianyuLive:
             if not search_text:
                 search_text = item_id or "未知商品"
 
-            logger.info(f"使用搜索文本匹配发货规则: {search_text[:100]}...")
+            if not use_sku:
+                logger.info('使用商品搜索文本匹配发货规则')
 
-            item_config_multi_spec = db_manager.get_item_multi_spec_status(self.cookie_id, item_id)
+            item_config_multi_spec = use_sku or db_manager.get_item_multi_spec_status(self.cookie_id, item_id)
             spec_name = ''
             spec_value = ''
             spec_name_2 = ''
@@ -12697,6 +12757,8 @@ class XianyuLive:
                             force_refresh=force_refresh
                         )
 
+                        if conflicts_with_sku_order(order_detail):
+                            return blocked_sku('订单详情与商品或账号不一致')
                         if _apply_spec_from_order_detail(order_detail):
                             logger.info(f"获取到规格信息: {spec_name} = {spec_value}")
                             if spec_name_2 and spec_value_2:
@@ -12720,6 +12782,8 @@ class XianyuLive:
                 if _get_order_spec_mode() == 'no_spec':
                     try:
                         cached_order = db_manager.get_order_by_id(order_id)
+                        if conflicts_with_sku_order(cached_order):
+                            return blocked_sku('缓存订单与商品或账号不一致')
                         if cached_order and _apply_spec_from_order_detail(cached_order):
                             logger.warning(
                                 f"订单 {order_id} 从数据库缓存恢复规格成功: "
@@ -12733,7 +12797,17 @@ class XianyuLive:
             order_spec_mode = _get_order_spec_mode()
             item_config_mode = 'spec_enabled' if item_config_multi_spec else 'no_spec'
 
-            if order_spec_mode != 'no_spec' and item_info is not None and not item_config_multi_spec:
+            if use_sku:
+                if not order_id:
+                    return blocked_sku('缺少订单号')
+                try:
+                    order_specs = sku_delivery.pairs(spec_name,spec_value,spec_name_2,spec_value_2)
+                    sku_rule,reason = sku_delivery.build_rule(db_manager,sku_scope,order_specs)
+                except ValueError:
+                    return blocked_sku('商品资料或订单规格缺失，请核查')
+                if not sku_rule:
+                    return blocked_sku(reason)
+            elif order_spec_mode != 'no_spec' and item_info is not None and not item_config_multi_spec:
                 logger.warning(
                     f"商品已配置为无规格，忽略订单解析到的规格并按普通规则匹配: "
                     f"order_spec_mode={order_spec_mode}, item_id={item_id or 'unknown'}, "
@@ -12758,7 +12832,10 @@ class XianyuLive:
             )
 
             delivery_rules = []
-            if order_spec_mode == 'two_spec':
+            if use_sku:
+                match_mode = match_mode_context = 'sku_exact'
+                delivery_rules = [sku_rule]
+            elif order_spec_mode == 'two_spec':
                 match_mode = 'two_spec_exact'
                 match_mode_context = match_mode
                 logger.info(
@@ -13001,6 +13078,17 @@ class XianyuLive:
                 await asyncio.sleep(delay_seconds)
                 logger.info(f"延时完成")
 
+            # 订单详情查询或延时期间切换了配置时，不能继续使用过期选券结果。
+            if order_id and conflicts_with_sku_order(db_manager.get_order_by_id(order_id)):
+                return blocked_sku('发货前订单与商品或账号不一致')
+            if use_sku != sku_delivery.active(db_manager,sku_scope):
+                return blocked_sku('发货模式发生变化，请重新核查')
+            if use_sku:
+                refreshed,_ = sku_delivery.build_rule(db_manager,sku_scope,order_specs)
+                if not refreshed or refreshed['sku_version'] != rule['sku_version'] or refreshed['card_id'] != rule['card_id']:
+                    return blocked_sku('规格或卡券配置已更改，请重新核查')
+                rule = refreshed
+
             # 检查是否存在订单ID，只有存在订单ID才处理发货内容
             if order_id:
                 # 保存订单基本信息到数据库（如果还没有详细信息）
@@ -13116,6 +13204,8 @@ class XianyuLive:
                         cookie_id=self.cookie_id,
                         buyer_id=send_user_id,
                     )
+                    if use_sku and not data_reservation:
+                        return blocked_sku('对应卡券库存不足或预占失败')
                     if data_reservation:
                         data_line = data_reservation.get('reserved_content')
                         delivery_content = data_line
@@ -19235,6 +19325,7 @@ class XianyuLive:
                                 'detail_url': card_data.get('detailUrl', ''),
                                 'pic_info': card_data.get('picInfo', {}),
                                 'detail_params': card_data.get('detailParams', {}),
+                                'itemSkuList': card_data.get('itemSkuList') or card_data.get('skuList') or [],
                                 'track_params': card_data.get('trackParams', {}),
                                 'item_label_data': card_data.get('itemLabelDataVO', {}),
                                 'card_type': card.get('cardType', 0)
@@ -19245,30 +19336,7 @@ class XianyuLive:
 
                     logger.info(f"成功获取到 {len(items_list)} 个商品")
 
-                    # 打印商品详细信息到控制台
-                    print("\n" + "="*80)
-                    print(f"📦 账号 {self.myid} 的商品列表 (第{page_number}页，{len(items_list)} 个商品)")
-                    print("="*80)
-
-                    for i, item in enumerate(items_list, 1):
-                        print(f"\n🔸 商品 {i}:")
-                        print(f"   商品ID: {item.get('id', 'N/A')}")
-                        print(f"   商品标题: {item.get('title', 'N/A')}")
-                        print(f"   价格: {item.get('price_text', 'N/A')}")
-                        print(f"   分类ID: {item.get('category_id', 'N/A')}")
-                        print(f"   商品状态: {item.get('item_status', 'N/A')}")
-                        print(f"   拍卖类型: {item.get('auction_type', 'N/A')}")
-                        print(f"   详情链接: {item.get('detail_url', 'N/A')}")
-                        if item.get('pic_info'):
-                            pic_info = item['pic_info']
-                            print(f"   图片信息: {pic_info.get('width', 'N/A')}x{pic_info.get('height', 'N/A')}")
-                            print(f"   图片链接: {pic_info.get('picUrl', 'N/A')}")
-                        print(f"   完整信息: {json.dumps(item, ensure_ascii=False, indent=2)}")
-
-                    print("\n" + "="*80)
-                    print("✅ 商品列表获取完成")
-                    print("="*80)
-
+                    # 仅记录数量，避免将商品、规格和账号资料写入服务日志。
                     # 自动保存商品信息到数据库
                     if items_list:
                         if fetch_item_details:

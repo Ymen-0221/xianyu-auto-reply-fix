@@ -33,6 +33,15 @@
 | 用户组下拉框布局 | static/css/admin.css、tests/test_user_permissions.py | 加载实际合并样式，检查注册默认组、用户组筛选及权限弹窗的箭头留白。窄屏长组名不超出容器。 |
 | 注册验证码收件提醒 | static/register.html | 在桌面和手机上模拟发送注册验证码，确认输入框下方的垃圾邮件箱提示在发送前、倒计时中和允许重发后都可见。 |
 | AI 会话记忆与多轮测试 | utils/ai_memory.py、chat_event_hub.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、utils/access_control.py、static/index.html、static/js/ai-memory.js、static/js/app.js、tests/test_ai_memory.py、tests/test_ai_reply_engine.py、tests/test_user_permissions.py | 用临时数据库与模拟模型验证连发、乱序与平台重发、自动回复回推、人工和规则回复、截断与摘要、商品隔离、清除、权限、过期请求、发送失败和补查降级。浏览器检查配置保存、连续测试、上下文预览。弹窗动画结束后方可清除，确认后立即移除旧文字，重开不显示旧记忆。 |
+| 按商品和 SKU 严格发货 | utils/sku_delivery.py、utils/relist_store.py、utils/access_control.py、db_manager.py、XianyuAutoAsync.py、reply_server.py、static/index.html、static/js/app.js、static/js/sku-delivery.js、tests/test_sku_delivery.py、tests/test_auto_relist.py、tests/test_external_delivery_control.py、tests/test_product_publish_reliability.py | 在隔离库验证账号和商品隔离、订单详情冲突、单规格和双规格、延时修改、模拟无副作用、卡密预占和确认、预警去重、权限、同步和发布、续售、备份恢复。用模拟 WebSocket 验证月卡和年卡分别消费，未知规格无法发货。用 Chromium 检查桌面与手机配置界面。 |
+
+### SKU 发货升级与回滚
+
+- 入口为「自动发货 → 配置 SKU 发货」和商品列表的「SKU 发货」。需要商品、卡券和自动发货权限。新功能按商品启用，默认保持原发货流程。限制在当前用户和闲鱼账号，按商品 ID 与一组或两组完整的规格名称、值精确匹配。去掉首尾空白，区分大小写，双规格顺序可交换。订单接口无法稳定提供数字 SKU ID，改规格名、值或商品 ID 后请核对映射。
+- 商品列表与详情同步、成功发布时缓存可确认的结构化规格，打开配置时合并商品资料和有权限读取的发布素材、历史订单。规格可能缺漏或过期，需人工核对，支持手动补录。只保存选过卡券的行，批量保存校验配置版本。开启时自动打开商品多规格。关闭时保留绑定和商品多规格开关，恢复原发货规则。
+- 严格匹配优先于商品 ID 和关键词普通规则。规格缺失、未命中、冲突、卡券失效或库存不足时停止领卡。沿用原触发模式、订单保护、预占与确认流程。可在保存前模拟付款或自定义订单，仅检查匹配、触发来源和可用库存，不调用发卡接口、发送消息、扣卡或写订单。续售前检查全部绑定卡券，新商品继承绑定和预警线，不创建普通兜底规则。遇到已有冲突配置，保留目标并等待人工核对。
+- 在售商品的批量数据库存每分钟检查，默认余量不高于 3 份提醒，设为 0 时用尽提醒。相同卡券共享库存。补足后再次跌破预警线或低库存降到 0 时再次提醒。后台显示库存问题和近期拦截，拦截记录保留 7 天。启用账号通知渠道且具备通知权限时可推送，发送失败延迟重试。账号转移和删除清除相应配置、缓存和提醒。
+- 无新增依赖。启动时增量建立 sku_delivery、sku_catalog、sku_alerts、idx_sku_delivery_item 和 sku_cookie_delete、sku_cookie_transfer。服务器状态快照及系统级备份包含新表。个人备份不导出卡券和 SKU 绑定，不接受导入绑定。恢复个人备份时保留服务器内同用户同账号现有配置。切回旧版前先暂停受影响账号的自动发货、外部触发和续售，旧版会忽略严格映射并可能命中普通规则。保留新增表和最新订单库存，不直接回灌旧数据。
 
 ### AI 对话记忆升级与回滚
 

@@ -35,7 +35,7 @@ from utils.access_control import MENUS, GroupInput, MemberInput, authorize
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
-from utils import ai_memory
+from utils import ai_memory, sku_delivery
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -1474,6 +1474,7 @@ async def start_scheduled_task_checker():
     asyncio.create_task(scheduled_task_checker())
     from auto_relist_task import auto_relist_task_loop
     asyncio.create_task(auto_relist_task_loop())
+    asyncio.create_task(sku_delivery.monitor(db_manager))
     logger.info("定时任务调度器已启动")
     try:
         from auto_rate_task import auto_rate_task_loop
@@ -10402,6 +10403,37 @@ async def update_card_with_image(
 
 
 # 自动发货规则API
+@app.get('/api/sku-delivery/items')
+def sku_delivery_items(current_user=Depends(get_current_user)):
+    return JSONResponse(sku_delivery.list_items(db_manager,current_user['user_id']),headers={'Cache-Control':'no-store'})
+
+
+def _sku_action(current_user, account, item, action, *args):
+    scope = current_user['user_id'], _ensure_cookie_access(account,current_user), item.strip()
+    try:
+        result = action(db_manager,scope,*args)
+        if isinstance(result,sku_delivery.Config):
+            result = result.model_dump()
+        return JSONResponse(result,headers={'Cache-Control':'no-store'})
+    except ValueError as exc:
+        raise HTTPException(400,str(exc)) from exc
+
+
+@app.get('/api/sku-delivery/config')
+def get_sku_config(account: str, item: str, current_user=Depends(get_current_user)):
+    return _sku_action(current_user,account,item,sku_delivery.editor)
+
+
+@app.put('/api/sku-delivery/config')
+def save_sku_config(account: str, item: str, data: sku_delivery.Config, current_user=Depends(get_current_user)):
+    return _sku_action(current_user,account,item,sku_delivery.save,data)
+
+
+@app.post('/api/sku-delivery/simulate')
+def simulate_sku_delivery(account: str, item: str, data: sku_delivery.Simulation, current_user=Depends(get_current_user)):
+    return _sku_action(current_user,account,item,sku_delivery.simulate,data)
+
+
 @app.get("/delivery-rules")
 def get_delivery_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
     """获取发货规则列表"""
@@ -11249,6 +11281,12 @@ async def _publish_product_to_account(
                 raise HTTPException(status_code=400, detail=f"商品发布失败: {error_message}")
 
         publish_succeeded = True
+        if published_item_id and normalized_sku_config:
+            try:
+                rows = sku_delivery.collect_payload({'sku_config':normalized_sku_config},published_item_id,trusted=True)
+                sku_delivery.remember(db_manager,cleaned_account_id,published_item_id,rows)
+            except Exception:
+                logger.warning('商品已发布，SKU 缓存未更新，可通过商品同步重新读取')
         item_url = _build_published_item_url(published_item_id)
         if created_log_id:
             db_manager.update_publish_log(
@@ -13853,20 +13891,17 @@ def clear_table_data(table_name: str, admin_user: Dict[str, Any] = Depends(requi
 @app.put("/items/{cookie_id}/{item_id}/multi-spec")
 def update_item_multi_spec(cookie_id: str, item_id: str, spec_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
     """更新商品的多规格状态"""
-    try:
-        from db_manager import db_manager
-
-        is_multi_spec = spec_data.get('is_multi_spec', False)
-
-        success = db_manager.update_item_multi_spec_status(cookie_id, item_id, is_multi_spec)
-
-        if success:
-            return {"message": f"商品多规格状态已{'开启' if is_multi_spec else '关闭'}"}
-        else:
-            raise HTTPException(status_code=404, detail="商品不存在")
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    from db_manager import db_manager
+    cookie_id = _ensure_cookie_access(cookie_id,current_user)
+    is_multi_spec = spec_data.get('is_multi_spec',False)
+    if not isinstance(is_multi_spec,bool):
+        raise HTTPException(400,'多规格开关必须为布尔值')
+    with db_manager.lock:
+        if not is_multi_spec and sku_delivery.active(db_manager,(current_user['user_id'],cookie_id,item_id)):
+            raise HTTPException(409,'请先在 SKU 发货中关闭严格匹配')
+        if not db_manager.update_item_multi_spec_status(cookie_id,item_id,is_multi_spec):
+            raise HTTPException(404,'商品不存在')
+    return {"message": f"商品多规格状态已{'开启' if is_multi_spec else '关闭'}"}
 
 
 # 商品多数量发货管理API

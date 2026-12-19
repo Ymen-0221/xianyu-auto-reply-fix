@@ -239,6 +239,8 @@ def required_features(method, path):
             return {'chat', 'reply'}
         if parts[2] in ('ai-pause','ai-memory'):
             return {'chat', 'ai'}
+    if root == 'api/sku-delivery':
+        return {'items','delivery','cards'}
     if root == 'items' and parts[-1] == 'multi-quantity-delivery':
         return {'items', 'delivery'}
     return {ROUTES[root]} if root in ROUTES else set()

@@ -209,6 +209,10 @@ class ProductPublishReliabilityServerTests(unittest.IsolatedAsyncioTestCase):
                 account_id="acc_ok",
                 title="防重复发布商品",
                 description="同步超时仍保留发布成功记录",
+                sku_config={
+                    "enabled": True, "properties": [{"name": "颜色", "values": ["蓝色", "红色"]}],
+                    "items": [{"values": [v], "price": 19.9, "quantity": 1} for v in ("蓝色","红色")],
+                },
                 images=[{"url": "https://img.alicdn.com/imgextra/i1/a.jpg"}],
                 current_price=19.9,
                 original_price=None,
@@ -224,6 +228,9 @@ class ProductPublishReliabilityServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved_log["item_id"], "888001")
         self.assertEqual(saved_log["sync_status"], "failed")
         self.assertIn("TimeoutError", saved_log["sync_message"])
+        from utils import sku_delivery
+        suggestions = sku_delivery.discover(self.db, (self.user_id, "acc_ok", "888001"), {})
+        self.assertEqual({r["specs"][0]["value"] for r in suggestions}, {"红色","蓝色"})
 
         # 验证同步阶段若被 CancelledError 打断，已成功的 publish_log 同样保持 success
         sync_entered = asyncio.Event()
