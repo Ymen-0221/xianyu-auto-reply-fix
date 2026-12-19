@@ -7161,6 +7161,8 @@ function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     if (techVal) promptsObj.tech = techVal;
     if (defaultVal) promptsObj.default = defaultVal;
     const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
+    const memory = aiMemory.read(validateCustomModel);
+    if (!memory) return null;
 
     return {
         ai_enabled: enabled,
@@ -7171,6 +7173,7 @@ function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
         max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent').value, 10),
         max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount').value, 100),
         max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds').value, 3),
+        memory,
         custom_prompts: customPromptsJson
     };
 }
@@ -7224,6 +7227,7 @@ async function configAIReply(accountId) {
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
 
+    aiMemory.load(settings.memory || {});
     // 重置旧的测试结果区，避免串号显示
     const testResult = document.getElementById('testResult');
     if (testResult) testResult.style.display = 'none';
@@ -7405,6 +7409,7 @@ async function _extractErrorMessage(response) {
 
 // 测试AI回复（直接携带当前弹窗未保存表单参数进行内存态试跑）
 async function testAIReply() {
+    const trial = aiMemory.generation();
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
     if (testBtn && testBtn.disabled) return;
     if (testBtn) {
@@ -7440,6 +7445,7 @@ async function testAIReply() {
     // 构建测试数据（携带当前弹窗表单配置）
     const testData = {
         message: testMessage,
+        history: aiMemory.history(),
         item_title: '测试商品',
         item_price: parseFloat(testItemPrice) || 100,
         item_desc: '这是一个用于测试AI回复功能的商品',
@@ -7463,6 +7469,8 @@ async function testAIReply() {
 
     if (response.ok) {
         const result = await response.json();
+        if (trial !== aiMemory.generation()) return;
+        aiMemory.record(testMessage, result.reply);
         setAlertVariant('alert-success');
         testReplyContent.textContent = '';
 
@@ -7481,6 +7489,7 @@ async function testAIReply() {
         showToast(hasUnsavedChanges ? 'AI回复测试成功（别忘了点「保存配置」生效）' : 'AI回复测试成功', 'success');
     } else {
         const errorMessage = await _extractErrorMessage(response);
+        if (trial !== aiMemory.generation()) return;
         setAlertVariant('alert-danger');
         testReplyContent.textContent = '';
         const errSpan = document.createElement('span');
@@ -7491,6 +7500,7 @@ async function testAIReply() {
     }
 
     } catch (error) {
+    if (trial !== aiMemory.generation()) return;
     console.error('测试AI回复失败:', error);
     setAlertVariant('alert-danger');
     if (testResult) testResult.style.display = 'block';

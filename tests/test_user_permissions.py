@@ -147,6 +147,24 @@ class AccessTests(unittest.TestCase):
         self.assertFalse(live._feature_enabled('ai'))
 
 
+    def test_chat_memory_requires_both_features_and_ownership(self):
+        from utils import ai_memory
+        self.db.save_cookie('shop','synthetic',self.uid)
+        ai_memory.preview(self.db,'shop','chat',{'current':'模拟聊天'})
+        url = '/api/chat/ai-memory?cookie_id=shop&chat_id=chat'
+        for method in (self.client.get,self.client.delete):
+            self.assertEqual(method(url).status_code,401)
+            self.assertEqual(method(url,headers=self.admin).status_code,403)
+            for missing in ('ai','chat'):
+                self.assign(self.initial,**{missing:False})
+                self.assertEqual(method(url,headers=self.seller).status_code,403)
+        self.assign(self.initial)
+        res = self.client.get(url,headers=self.seller)
+        self.assertEqual(res.headers['cache-control'],'no-store')
+        self.assertEqual(res.json()['context']['current'],'模拟聊天')
+        self.assertEqual(self.client.delete(url,headers=self.seller).status_code,200)
+        self.assertIsNone(self.client.get(url,headers=self.seller).json()['context'])
+
     def test_browser_group_editor_and_override(self):
         from playwright.sync_api import sync_playwright
         static = self.root / 'static'

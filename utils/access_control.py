@@ -237,7 +237,7 @@ def required_features(method, path):
             return {'chat', 'blacklist'}
         if parts[2] == 'keywords':
             return {'chat', 'reply'}
-        if parts[2] == 'ai-pause':
+        if parts[2] in ('ai-pause','ai-memory'):
             return {'chat', 'ai'}
     if root == 'items' and parts[-1] == 'multi-quantity-delivery':
         return {'items', 'delivery'}

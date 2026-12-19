@@ -43,6 +43,7 @@ from utils.notification_dispatcher import (
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
 from utils.ai_item_context import build_ai_item_info
+from utils import ai_memory
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
 
@@ -10942,7 +10943,7 @@ class XianyuLive:
         except Exception as e:
             logger.error(f"更新卡券图片URL失败: {e}")
 
-    async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str):
+    async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str, batch=None):
         """获取AI回复"""
         if not self._feature_enabled('ai'):
             return None
@@ -10965,6 +10966,11 @@ class XianyuLive:
 
             # 从数据库获取商品信息
             from db_manager import db_manager
+            item_id = ai_memory.effective_item(db_manager,self.cookie_id,chat_id,send_user_id,item_id)
+            if AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
+                return None
+            opts = ai_memory.options(db_manager.get_ai_reply_settings(self.cookie_id).get('memory'))
+            remote = await ai_memory.supplement(self,db_manager,chat_id,send_user_id,item_id,opts)
             item_info_raw = db_manager.get_item_info(self.cookie_id, item_id)
 
             if not item_info_raw:
@@ -10972,7 +10978,7 @@ class XianyuLive:
                 # 使用默认商品信息
                 item_info = {
                     'title': '商品信息获取失败',
-                    'price': 0,
+                    'price': '未知',
                     'desc': '暂无商品描述'
                 }
             else:
@@ -10987,11 +10993,11 @@ class XianyuLive:
                 cookie_id=self.cookie_id,
                 user_id=send_user_id,
                 item_id=item_id,
-                skip_wait=True  # 跳过内部等待，因为外部已实现防抖
+                skip_wait=True, batch=batch, remote=remote
             )
 
             if reply:
-                logger.info(f"【{self.cookie_id}】AI回复生成成功: {reply}")
+                logger.info("AI 候选回复已生成，等待发送前校验")
                 return reply
             else:
                 logger.warning(f"AI回复生成失败")
@@ -17130,9 +17136,9 @@ class XianyuLive:
     async def _schedule_debounced_reply(self, chat_id: str, message_data: dict, websocket,
                                        send_user_name: str, send_user_id: str, send_message: str,
                                        item_id: str, msg_time: str, dedupe_message_id: str = None,
-                                       dedupe_create_time: int = 0):
+                                       dedupe_create_time: int = 0, chat_row_id=None, allow_ai=True):
         """
-        调度防抖回复：如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
+        保留同一买家和商品的连续消息，规则按末句匹配，AI 可合并本轮分句。
         
         Args:
             chat_id: 聊天ID
@@ -17170,17 +17176,36 @@ class XianyuLive:
         if not await self._reserve_message_reply(message_id):
             return
 
+        if allow_ai:
+            ai_memory.visible_incoming(db_manager,chat_row_id,self.cookie_id,dedupe_message_id)
+        opts_db = db_manager.get_ai_reply_settings(self.cookie_id)
+        opts = ai_memory.options(opts_db.get('memory'))
+        delay = opts['delay'] if opts_db.get('ai_enabled') else None
+        if delay is None:
+            delay = self.message_debounce_delay
+        product = ai_memory.effective_item(db_manager,self.cookie_id,chat_id,send_user_id,item_id)
+        if not chat_row_id and allow_ai:
+            chat_row_id = ai_memory.match_current(db_manager,self.cookie_id,chat_id,send_user_id,send_message)
+        batch_key = (send_user_id,product if ai_memory._known(product) else '')
         async with self.message_debounce_lock:
-            # 如果该chat_id已有防抖任务，取消它
+            batch = []
+            # 只取消等待中的任务，已发起的模型请求另行检查新消息。
             if chat_id in self.message_debounce_tasks:
-                old_task = self.message_debounce_tasks[chat_id].get('task')
+                previous = self.message_debounce_tasks[chat_id]
+                if previous.get('batch_key') == batch_key:
+                    batch = previous.get('batch',[])
+                old_task = previous.get('task')
                 if old_task and not old_task.done():
                     old_task.cancel()
                     logger.warning(f"【{self.cookie_id}】取消chat_id {chat_id} 的旧防抖任务")
 
-            # 更新最后一条消息信息
+            if allow_ai:
+                batch = (batch + [(chat_row_id,send_message)])[-100:]
+            else:
+                batch = []
             current_timer = time.time()
             self.message_debounce_tasks[chat_id] = {
+                'batch_key':batch_key, 'batch':batch,
                 'last_message': {
                     'message_id': message_id,
                     'message_data': message_data,
@@ -17199,7 +17224,7 @@ class XianyuLive:
                 saved_timer = current_timer  # 保存创建任务时的时间戳
                 try:
                     # 等待防抖延迟时间
-                    await asyncio.sleep(self.message_debounce_delay)
+                    await asyncio.sleep(delay)
                     
                     # 检查是否仍然是最新的消息（防止在等待期间有新消息）
                     async with self.message_debounce_lock:
@@ -17228,7 +17253,7 @@ class XianyuLive:
                         last_msg['send_message'],
                         last_msg['item_id'],
                         chat_id,
-                        last_msg['msg_time']
+                        last_msg['msg_time'], ai_batch=batch, allow_ai=allow_ai
                     )
                     # 无异常即视为已收口，把 in-flight 预占转成已处理（防止短时间重复入队）
                     await self._finalize_message_reply(last_msg['message_id'], reason="回复链处理完成")
@@ -17247,16 +17272,16 @@ class XianyuLive:
                         pass
                     # 确保从防抖任务中移除
                     async with self.message_debounce_lock:
-                        if chat_id in self.message_debounce_tasks:
+                        if self.message_debounce_tasks.get(chat_id,{}).get('timer') == saved_timer:
                             del self.message_debounce_tasks[chat_id]
             
             task = self._create_tracked_task(debounce_task())
             self.message_debounce_tasks[chat_id]['task'] = task
-            logger.warning(f"【{self.cookie_id}】为chat_id {chat_id} 创建防抖任务，延迟 {self.message_debounce_delay} 秒")
+            logger.warning(f"【{self.cookie_id}】为chat_id {chat_id} 创建防抖任务，延迟 {delay} 秒")
 
     async def _process_chat_message_reply(self, message_data: dict, websocket, send_user_name: str,
                                          send_user_id: str, send_message: str, item_id: str,
-                                         chat_id: str, msg_time: str):
+                                         chat_id: str, msg_time: str, ai_batch=None, allow_ai=True):
         """
         处理聊天消息的回复逻辑（从handle_message中提取出来的核心回复逻辑）
         
@@ -17307,7 +17332,7 @@ class XianyuLive:
             if message_filter_result.get('skip_auto_reply'):
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】命中消息过滤规则，跳过自动回复")
                 return
-            skip_ai_reply = bool(message_filter_result.get('skip_ai_reply'))
+            skip_ai_reply = not allow_ai or bool(message_filter_result.get('skip_ai_reply'))
 
             reply = None
             reply_source = None
@@ -17344,7 +17369,10 @@ class XianyuLive:
                         elif AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
                             logger.info('当前买家和商品处于人工接管的AI暂停期')
                         else:
-                            reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id)
+                            ai_item = ai_memory.effective_item(db_manager,self.cookie_id,chat_id,send_user_id,item_id)
+                            ai_edge = ai_memory.boundary(db_manager,self.cookie_id,chat_id)
+                            ai_last = ai_memory.latest(db_manager,self.cookie_id,chat_id)
+                            reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id, batch=ai_batch)
                             if reply:
                                 reply_source = 'AI'
                                 ai_filter_result = await self._apply_message_filters(
@@ -17384,8 +17412,15 @@ class XianyuLive:
             # 商品信息会在其他有完整信息的地方保存（如发货规则匹配时）
             # 消息通知已在收到消息时立即发送，此处不再重复发送
 
-            if reply and reply_source == 'AI' and AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
-                return
+            if reply and reply_source == 'AI':
+                if (AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,ai_item)
+                        or pause_manager.is_chat_paused(chat_id,self.cookie_id)
+                        or ai_memory.boundary(db_manager,self.cookie_id,chat_id)!=ai_edge
+                        or ai_memory.latest(db_manager,self.cookie_id,chat_id)!=ai_last):
+                    return
+                if ai_batch and (not self._feature_enabled('ai') or
+                                 not db_manager.get_ai_reply_settings(self.cookie_id)['ai_enabled']):
+                    return
 
             # 如果有回复内容，发送消息
             if reply:
@@ -17407,7 +17442,9 @@ class XianyuLive:
                         logger.error(f"[{msg_time}] 【{reply_source}图片发送失败】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id})")
                 else:
                     # 普通文本消息
-                    await self.send_msg(websocket, chat_id, send_user_id, reply)
+                    sent = await self.send_msg(websocket, chat_id, send_user_id, reply)
+                    if sent is False:
+                        return
                     # 记录发出的消息
                     msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                     logger.info(f"[{msg_time}] 【{reply_source}发出】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {reply}")
@@ -17426,6 +17463,10 @@ class XianyuLive:
                             item_id=item_id, direction=1, reply_source=reply_source,
                             media_url=media_url, link_url=link_url, extra_json=extra_json,
                         )
+                        if reply_source == 'AI':
+                            from ai_reply_engine import ai_reply_engine
+                            ai_reply_engine.save_conversation(chat_id, self.cookie_id, send_user_id,
+                                                              ai_item, 'assistant', ai_memory.clean(reply))
                         publish_chat_message(self.cookie_id, {
                             'msg_id': _msg_id_db, 'chat_id': chat_id,
                             'sender_id': self.myid, 'sender_name': self.cookie_id,
@@ -17946,6 +17987,7 @@ class XianyuLive:
                 f"direction={message_direction}, contentType={content_type}"
             )
 
+            incoming_row_id = None
             if send_user_id == self.myid and not is_system_message:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】[{msg_id}] 【手动发出】 商品({item_id}): {send_message}")
 
@@ -18010,9 +18052,10 @@ class XianyuLive:
                         sender_id=send_user_id, sender_name=send_user_name,
                         content=send_message, content_type=content_type,
                         image_url=image_url,
-                        item_id=item_id, direction=2,
+                        item_id=item_id, direction=2, ai_visible=False,
                         media_url=media_url, link_url=link_url, extra_json=extra_json,
                     )
+                    incoming_row_id = _msg_id_db
                     publish_chat_message(self.cookie_id, {
                         'msg_id': _msg_id_db, 'chat_id': chat_id,
                         'sender_id': send_user_id, 'sender_name': send_user_name,
@@ -18563,8 +18606,9 @@ class XianyuLive:
                 )
                 return
 
-            # 使用防抖机制处理聊天消息回复
-            # 如果用户连续发送消息，等待用户停止发送后再回复最后一条消息
+            # 过滤、订单和卡券流程提前返回的记录不可进入模型上下文。
+            allow_ai = (not message_filter_result.get('skip_ai_reply') and not is_system_message
+                        and not is_group_message and message_route == 'user_chat')
             await self._schedule_debounced_reply(
                 chat_id=chat_id,
                 message_data=message_data,
@@ -18575,7 +18619,7 @@ class XianyuLive:
                 item_id=item_id,
                 msg_time=msg_time,
                 dedupe_message_id=dedupe_message_id,
-                dedupe_create_time=create_time,
+                dedupe_create_time=create_time, chat_row_id=incoming_row_id, allow_ai=allow_ai,
             )
 
         except Exception as e:

@@ -26,6 +26,9 @@ from utils.security_helpers import (
     is_show_login_info_forced_disabled,
 )
 
+from utils import ai_memory
+
+
 class DBManager:
     """SQLite数据库管理，持久化存储Cookie和关键字"""
     
@@ -1214,6 +1217,7 @@ Cookie数量: {cookie_count}
             initialize_login_audit_schema(cursor)
             from utils.ai_pause import initialize_ai_pause_schema
             initialize_ai_pause_schema(cursor)
+            ai_memory.initialize(cursor)
 
             # 迁移notification_templates表以支持新的模板类型
             self._migrate_notification_templates(cursor)
@@ -3434,8 +3438,9 @@ Cookie数量: {cookie_count}
                 INSERT OR REPLACE INTO ai_reply_settings
                 (cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                  max_discount_percent, max_discount_amount, max_bargain_rounds,
-                 custom_prompts, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 custom_prompts, memory_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?,
+                    (SELECT memory_json FROM ai_reply_settings WHERE cookie_id=?), '{}'), CURRENT_TIMESTAMP)
                 ''', (
                     cookie_id,
                     settings.get('ai_enabled', False),
@@ -3446,7 +3451,9 @@ Cookie数量: {cookie_count}
                     settings.get('max_discount_percent', 10),
                     settings.get('max_discount_amount', 100),
                     settings.get('max_bargain_rounds', 3),
-                    settings.get('custom_prompts', '')
+                    settings.get('custom_prompts', ''),
+                    json.dumps(ai_memory.options(settings['memory'])) if settings.get('memory') is not None else None,
+                    cookie_id
                 ))
                 self.conn.commit()
                 logger.debug(f"AI回复设置保存成功: {cookie_id}")
@@ -3464,7 +3471,7 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, memory_json
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -3479,7 +3486,8 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': result[5],
                         'max_discount_amount': result[6],
                         'max_bargain_rounds': result[7],
-                        'custom_prompts': result[8]
+                        'custom_prompts': result[8],
+                        'memory': ai_memory.options(result[9])
                     }
                 else:
                     # 返回默认设置
@@ -3492,7 +3500,7 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
-                        'custom_prompts': ''
+                        'memory': ai_memory.options(), 'custom_prompts': ''
                     }
             except Exception as e:
                 logger.error(f"获取AI回复设置失败: {e}")
@@ -3505,7 +3513,7 @@ Cookie数量: {cookie_count}
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
-                    'custom_prompts': ''
+                    'memory': ai_memory.options(), 'custom_prompts': ''
                 }
 
     def get_all_ai_reply_settings(self) -> Dict[str, dict]:
@@ -3516,7 +3524,7 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, memory_json
                 FROM ai_reply_settings
                 ''')
 
@@ -3532,7 +3540,8 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': row[6],
                         'max_discount_amount': row[7],
                         'max_bargain_rounds': row[8],
-                        'custom_prompts': row[9]
+                        'custom_prompts': row[9],
+                        'memory': ai_memory.options(row[10])
                     }
 
                 return result
@@ -11795,7 +11804,7 @@ Cookie数量: {cookie_count}
                           direction: int = 2, reply_source: str = None,
                           media_url: str = None, link_url: str = None,
                           extra_json: str = None,
-                          created_at: str = None) -> Optional[int]:
+                          created_at: str = None, ai_visible: bool = True) -> Optional[int]:
         """保存聊天消息"""
         with self.lock:
             try:
@@ -11818,8 +11827,11 @@ Cookie数量: {cookie_count}
                     """, (cookie_id, chat_id, sender_id, sender_name, content,
                           content_type, image_url, item_id, direction, reply_source,
                           media_url, link_url, extra_json))
+                row_id = cursor.lastrowid
+                if not ai_visible:
+                    cursor.execute('UPDATE chat_messages SET ai_visible=0 WHERE id=?', (row_id,))
                 self.conn.commit()
-                return cursor.lastrowid
+                return row_id
             except Exception as e:
                 logger.error(f"保存聊天消息失败: {e}")
                 self.conn.rollback()

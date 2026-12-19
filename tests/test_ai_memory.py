@@ -1,0 +1,193 @@
+"""Exercise the actual model input and asynchronous delivery pipeline with synthetic chats."""
+import asyncio
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from support import IsolatedDatabaseMixin
+from utils import ai_memory as memory
+
+
+class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import ai_reply_engine
+        import XianyuAutoAsync as x
+
+        for name in ('db_manager.db_manager', 'ai_reply_engine.db_manager', 'XianyuAutoAsync.db_manager'):
+            self.enterContext(patch(name, self.db))
+        self.enterContext(patch('chat_event_hub.publish_chat_message'))
+        self.enterContext(patch.object(x, 'AUTO_REPLY', {'enabled': True}))
+        self.enterContext(patch.object(x.pause_manager, 'is_chat_paused', return_value=False))
+        self.engine = ai_reply_engine.AIReplyEngine()
+        self.enterContext(patch.object(ai_reply_engine, 'ai_reply_engine', self.engine))
+        self.model = self.enterContext(patch.object(self.engine, '_dispatch_api_call', return_value='模拟回复'))
+        with self.db.conn:
+            for table in ['chat_messages','ai_conversations','ai_memory_reset','ai_reply_pauses']:
+                self.db.conn.execute('DELETE FROM '+table)
+        if hasattr(self.db,'_ai_previews'):
+            self.db._ai_previews.clear()
+        self.db.save_cookie('acc','synthetic',1)
+        self.db.save_cookie('other','synthetic',1)
+        self.configure()
+        live = self.live = x.XianyuLive.__new__(x.XianyuLive)
+        live.cookie_id, live.myid = 'acc','seller'
+        live._feature_enabled = Mock(return_value=True)
+        live._check_buyer_blacklist_for_action = Mock(return_value=False)
+        live._apply_message_filters = AsyncMock(return_value={})
+        live.get_item_specific_reply = AsyncMock(return_value=None)
+        live.get_keyword_reply = AsyncMock(return_value=None)
+        live.get_default_reply = AsyncMock(return_value=None)
+        live.list_conversation_messages_page = AsyncMock()
+        live.send_msg = AsyncMock()
+        live.background_tasks = set()
+        live.message_debounce_tasks = {}
+        live._message_debounce_delay = .04
+        live.message_debounce_lock = asyncio.Lock()
+        live.processed_message_ids = {}
+        live.pending_message_ids = {}
+        live.processed_message_ids_lock = asyncio.Lock()
+        live.processed_message_ids_max_size = 10000
+        live.message_expire_time = 3600
+        live.pending_message_expire_time = 300
+
+    def configure(self, **opts):
+        self.assertTrue(self.db.save_ai_reply_settings('acc', {'ai_enabled':True,'memory':opts}))
+
+    def add(self, text, source=None, item='i', buyer='buyer', account='acc', chat='c', visible=True):
+        n = self.db.save_chat_message(account,chat,'seller' if source else buyer,'模拟',text,
+                                      item_id=item,direction=1 if source else 2,
+                                      reply_source=source,ai_visible=visible)
+        self.assertTrue(n)
+        return n
+
+    async def process(self, text):
+        row = self.add(text)
+        await self.live._process_chat_message_reply({},'ws','模拟','buyer',text,'i','c','time',ai_batch=[(row,text)])
+
+    def prompt(self):
+        return self.model.call_args.args[1][-1]['content']
+
+    async def test_debounce_keeps_order_sends_only_once(self):
+        for message in ('要深蓝色','大号','还有货吗'):
+            row = self.add(message,visible=False)
+            memory.visible_incoming(self.db,row,'acc',str(row))
+            await self.live._schedule_debounced_reply('c',{},'ws','模拟','buyer',message,'i','time',
+                                                       dedupe_message_id=str(row),chat_row_id=row)
+            await asyncio.sleep(0)
+        await asyncio.gather(*list(self.live.background_tasks))
+        self.live.send_msg.assert_awaited_once()
+        self.model.assert_called_once()
+        prompt = self.prompt()
+        self.assertIn('要深蓝色\n大号\n还有货吗',prompt)
+        self.assertEqual(prompt.count('还有货吗'),1)
+        self.assertIn('第1轮',prompt)
+        self.live.list_conversation_messages_page.assert_not_called()
+        await self.process('能便宜吗')
+        self.assertEqual(self.prompt().count('模拟回复'),1)
+        self.assertIn('深蓝色',self.prompt())
+
+    async def test_transcript_scope_source_order_and_redaction(self):
+        self.add('苹果手机')
+        self.add('85元包邮','手动',None)
+        self.add('预售七天','关键词')
+        self.add('周日休息','默认')
+        self.add('人工确认','指定商品')
+        self.add('电话13812345678，验证码 1234')
+        self.add('被过滤的内容',visible=False)
+        self.add('其他账号',account='other')
+        self.add('其他买家',buyer='b')
+        self.add('别人的报价','手动')
+        self.add('其他会话',chat='x')
+        self.add('另一件商品',item='j')
+        self.add('商品乙报价','手动',None)
+        await self.process('刚才说的价格呢')
+        prompt = self.prompt()
+        self.assertLess(prompt.index('苹果手机'),prompt.index('85元包邮'))
+        for present in ('预售七天','周日休息','人工确认','已隐藏'):
+            self.assertIn(present,prompt)
+        for absent in ('被过滤的内容','其他账号','其他买家','别人的报价','其他会话','另一件商品','商品乙报价','13812345678','1234'):
+            self.assertNotIn(absent,prompt)
+        self.configure(manual=False,rules=False)
+        await self.process('下一句')
+        for absent in ('预售七天','85元包邮','周日休息','人工确认'):
+            self.assertNotIn(absent,self.prompt())
+
+    async def test_long_dialogue_paged_summary_controls_and_reset(self):
+        self.add('我需要标准版')
+        self.add('最低 85 元包邮','手动')
+        for i in range(270):
+            self.add(f'普通内容{i}')
+        self.configure(limit=5)
+        await self.process('有货吗')
+        self.assertIn('最低 85 元包邮',self.prompt())
+        self.assertIn('普通内容269',self.prompt())
+        self.assertNotIn('普通内容100',self.prompt())
+        snapshot = memory.preview(self.db,'acc','c')
+        self.assertEqual(len(snapshot['history']),5)
+        self.configure(summary=False,limit=5)
+        await self.process('现在呢')
+        self.assertNotIn('85 元',self.prompt())
+        memory.reset(self.db,'acc','c@goofish')
+        self.assertIsNone(memory.preview(self.db,'acc','c'))
+        self.assertTrue(self.db.get_chat_messages('acc','c'))
+        self.configure(remote=True)
+        await self.process('清除后')
+        self.assertNotIn('模拟回复',self.prompt())
+        self.assertNotIn('最低',self.prompt())
+        self.live.list_conversation_messages_page.assert_not_called()
+        self.configure(enabled=False)
+        await self.process('单轮')
+        self.assertNotIn('清除后',self.prompt())
+
+    async def test_filtered_failed_and_stale_drafts_never_become_history(self):
+        self.live._apply_message_filters = AsyncMock(side_effect=[{}, {'matched':True,'skip_ai_reply':True}])
+        await self.process('先问')
+        self.live.send_msg.assert_not_awaited()
+        self.live._apply_message_filters = AsyncMock(return_value={})
+        self.live.send_msg.side_effect = OSError('synthetic failure')
+        await self.process('发送失败')
+        self.live.send_msg.reset_mock(side_effect=True)
+        def newer(*args):
+            self.add('新问题')
+            return '过期回复'
+        self.model.side_effect = newer
+        await self.process('正在生成')
+        self.live.send_msg.assert_not_awaited()
+        self.model.side_effect = None
+        await self.process('最后一次')
+        self.assertNotIn('模拟回复',self.prompt())
+        self.assertNotIn('过期回复',self.prompt())
+        self.live.send_msg.assert_awaited_once()
+
+    async def test_remote_opt_in_dedup_scope_and_fallback(self):
+        import json
+        def row(uid, sender, text, item='i'):
+            return {'messageId':uid,'createTime':1700000000000,
+                    'message':{'extension':json.dumps({'senderUserId':sender,'itemId':item,'reminderContent':text})}}
+        self.configure(remote=True)
+        self.live.list_conversation_messages_page.return_value = {'userMessageModels':[
+            row('1','buyer','以前的问题'),row('1','buyer','以前的问题'),
+            row('2','other','外人消息'),row('3','buyer','其他商品','j')]}
+        await self.process('接着聊')
+        self.assertEqual(self.prompt().count('以前的问题'),1)
+        self.assertNotIn('外人消息',self.prompt())
+        self.assertNotIn('其他商品',self.prompt())
+        self.live.list_conversation_messages_page.side_effect = TimeoutError()
+        await self.process('补查超时')
+        self.assertIn('接着聊',self.prompt())
+        self.assertIn('补查超时',self.prompt())
+
+    async def test_settings_upgrade_and_fallback_item(self):
+        self.configure(limit=23,delay=4)
+        self.db.save_ai_reply_settings('acc',{'ai_enabled':True})
+        self.add('第一句')
+        self.add('缺商品',item='auto_buyer_123')
+        self.assertEqual(memory.effective_item(self.db,'acc','c','buyer','auto_buyer_123'),'i')
+        self.assertEqual(memory.effective_item(self.db,'acc','c','other','auto_buyer_456'),'auto_buyer_456')
+        self.assertEqual(self.db.get_ai_reply_settings('acc')['memory']['limit'],23)
+        memory.reset(self.db,'acc','c')
+        reopened = self.database_type(self.db.db_path)
+        try:
+            self.assertGreater(memory.boundary(reopened,'acc','c')[0],0)
+            self.assertEqual(reopened.get_ai_reply_settings('acc')['memory']['delay'],4)
+        finally:
+            reopened.close()

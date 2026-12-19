@@ -35,6 +35,7 @@ from utils.access_control import MENUS, GroupInput, MemberInput, authorize
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
+from utils import ai_memory
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -12201,6 +12202,7 @@ class BatchDeleteRequest(BaseModel):
 
 
 class AIReplySettings(BaseModel):
+    memory: Optional[ai_memory.MemoryOptions] = None
     ai_enabled: bool
     model_name: str = "qwen-plus"
     api_key: str = ""
@@ -12413,6 +12415,14 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             if not ai_reply_engine.is_ai_enabled(cookie_id):
                 raise HTTPException(status_code=400, detail='该账号未启用AI回复')
 
+        history = test_data.get('history', [])
+        if not isinstance(history, list) or len(history)>50:
+            raise HTTPException(400, '测试历史最多保留 50 轮')
+        try:
+            turns = [ai_memory.TestTurn.model_validate(turn) for turn in history]
+        except ValueError:
+            raise HTTPException(400, '请检查测试对话的内容和长度')
+
         # 构造测试数据
         test_message = str(test_data.get('message') or '').strip() or '你好'
         test_item_info = {
@@ -12433,6 +12443,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             settings_override=effective_settings,
             raise_on_error=True,
             persist_conversation=False,
+            test_history=turns,
         )
 
         if reply:
@@ -15666,6 +15677,25 @@ def set_ai_manual_pause_config(cid:str,request:AiManualPauseConfigIn,current_use
     cid = _ensure_cookie_access(cid,current_user)
     AIPauseStore(db_manager).set_config(cid,request.enabled,request.minutes)
     return {'success':True}
+
+
+@app.get('/api/chat/ai-memory')
+def ai_context_preview(cookie_id: str, chat_id: str, current_user=Depends(get_current_user)):
+    account = _ensure_cookie_access(cookie_id, current_user)
+    snapshot = ai_memory.preview(db_manager, account, chat_id)
+    return JSONResponse({'context': snapshot}, headers={'Cache-Control': 'no-store'})
+
+
+@app.delete('/api/chat/ai-memory')
+def clear_ai_context(cookie_id: str, chat_id: str, current_user=Depends(get_current_user)):
+    account = _ensure_cookie_access(cookie_id, current_user)
+    if not chat_id.strip() or len(chat_id)>160:
+        raise HTTPException(400, '请选择有效会话')
+    try:
+        ai_memory.reset(db_manager, account, chat_id)
+    except ValueError:
+        raise HTTPException(400, '请选择有效会话')
+    return {'success': True}
 
 
 @app.get('/api/chat/ai-pause')

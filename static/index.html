@@ -3290,6 +3290,7 @@
                       <small class="text-muted ms-2" id="chatHeaderItemId"></small>
                       <div class="small text-muted mt-1" id="chatHeaderMeta"></div>
                       <div class="small text-warning" id="chatAiPauseState"></div>
+                      <button class="btn btn-sm btn-link p-0" type="button" data-feature="ai" onclick="aiMemory.inspect()"><i class="bi bi-chat-left-text me-1"></i>查看 AI 上下文</button>
                     </div>
                     <div class="d-flex gap-1">
                       <button class="btn btn-sm btn-outline-warning" onclick="setCurrentChatAiPause(false)" title="仅暂停当前商品的AI回复10分钟">暂停AI</button>
@@ -5500,6 +5501,7 @@
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>
+  <script src="/static/js/ai-memory.js"></script>
 
   <!-- 默认回复管理模态框 -->
   <div class="modal fade" id="defaultReplyModal" tabindex="-1" aria-labelledby="defaultReplyModalLabel" aria-hidden="true">
@@ -5668,6 +5670,25 @@
 
   
 
+  <div class="modal fade" id="memoryPreview" tabindex="-1" aria-labelledby="memoryPreviewTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 id="memoryPreviewTitle" class="modal-title"><i class="bi bi-chat-left-text me-2"></i>AI 对话上下文</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
+        </div>
+        <div class="modal-body">
+          <p class="text-muted small">这里显示本会话最近一次模型请求中的对话部分，已遮盖常见敏感信息。预览最多保留 30 分钟，服务重启后清空。</p>
+          <div class="border rounded p-3 text-break" style="white-space: pre-wrap" id="memoryContent" aria-live="polite"></div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-outline-danger me-auto" id="memoryClear" type="button">清除本会话记忆</button>
+          <button class="btn btn-secondary" data-bs-dismiss="modal" type="button">关闭</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- AI回复配置模态框 -->
   <div class="modal fade" id="aiReplyConfigModal" tabindex="-1">
     <div class="modal-dialog modal-lg ai-reply-dialog">
@@ -5730,6 +5751,35 @@
                     <input class="form-control" type="number" id="aiManualPauseMinutes" min="1" max="1440" value="10">
                     <small class="text-muted">按账号、买家和商品分别暂停，重启后仍有效。在线客服中可立即恢复；已有整体暂停和过滤规则仍生效。</small>
                   </div>
+                  <div class="ai-config-block" id="memoryOptions">
+                    <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                      <label class="fw-semibold" for="memory-enabled"><i class="bi bi-chat-left-text me-2"></i>对话记忆</label>
+                      <div class="form-check form-switch mb-0"><input type="checkbox" class="form-check-input" id="memory-enabled" checked></div>
+                    </div>
+                    <p class="form-text mt-0 mb-3">仅关联当前账号、会话和买家。选中的历史内容会随问题一起发送给所配置的模型。</p>
+                    <div class="row g-3 mb-3">
+                      <div class="col-sm-6">
+                        <label for="memory-limit" class="form-label">近期消息条数</label>
+                        <input class="form-control" type="number" id="memory-limit" min="5" max="100" required value="40">
+                        <small class="form-text">可选 5 至 100 条，超长内容会截短。</small>
+                      </div>
+                      <div class="col-sm-6">
+                        <label for="memory-delay" class="form-label">等待时间（秒）</label>
+                        <input class="form-control" type="number" id="memory-delay" min="0" max="30" placeholder="跟随系统">
+                        <small class="form-text">0 至 30 秒，留空沿用系统设置。</small>
+                      </div>
+                    </div>
+                    <div class="row g-2">
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-merge" class="form-check-input" checked><label class="form-check-label" for="memory-merge">合并连续提问</label></div></div>
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-separate_items" class="form-check-input" checked><label class="form-check-label" for="memory-separate_items">按商品隔离</label></div></div>
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-manual" class="form-check-input" checked><label class="form-check-label" for="memory-manual">包含人工回复</label></div></div>
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-rules" class="form-check-input" checked><label class="form-check-label" for="memory-rules">包含关键词和默认等回复</label></div></div>
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-summary" class="form-check-input" checked><label class="form-check-label" for="memory-summary">提取早期对话要点</label></div></div>
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-remote" class="form-check-input"><label class="form-check-label" for="memory-remote">本地记录不足时从闲鱼补查</label></div></div>
+                    </div>
+                    <small id="memory-remote-info" class="form-text" hidden>补查需要在线客服权限，并同时包含人工和规则回复。</small>
+                  </div>
+
                   <div class="ai-config-block ai-preset-block">
                     <label class="form-label mb-1">API配置预设</label>
                     <small class="form-text text-muted d-block mb-2">保存常用配置，一键切换到不同供应商参数</small>
@@ -5892,16 +5942,21 @@
             <div class="card ai-section-card" id="testArea" style="display: none;">
               <div class="card-header ai-section-header">
                 <div class="ai-section-title">
-                  <h6 class="mb-0"><i class="bi bi-play-circle me-2"></i>功能测试</h6>
+                  <h6 class="mb-0"><i class="bi bi-play-circle me-2"></i>多轮对话测试</h6>
                   <small class="ai-section-desc">联调参数并预览最终回复</small>
                 </div>
                 <span class="ai-section-tag">验证层</span>
               </div>
               <div class="card-body">
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+                  <small id="aiTrialMode" class="text-muted"></small>
+                  <button class="btn btn-sm btn-outline-secondary" type="button" onclick="aiMemory.resetTrial()">重新开始</button>
+                </div>
+                <div class="small mb-2" id="aiTrialHistory" style="max-height: 210px; overflow: auto" aria-live="polite"></div>
                 <div class="ai-test-grid">
                   <div class="ai-test-input">
                     <label for="testMessage" class="form-label">测试消息</label>
-                    <input type="text" class="form-control" id="testMessage"
+                    <input type="text" class="form-control" id="testMessage" maxlength="2000"
                            value="你好，这个商品能便宜点吗？" placeholder="输入测试消息">
                   </div>
 
@@ -5916,7 +5971,7 @@
                   <button type="button" class="btn btn-outline-primary ai-test-btn" onclick="testAIReply()">
                     <i class="bi bi-play me-1"></i>测试AI回复
                   </button>
-                  <small class="form-text text-muted">使用当前表单配置发起一次模拟请求（不会自动保存），用于快速校验效果</small>
+                  <small class="form-text text-muted">测试会调用所选模型，不会发送给买家或写入真实聊天。</small>
                 </div>
 
                 <div id="testResult" class="ai-test-result mt-3" style="display: none;">

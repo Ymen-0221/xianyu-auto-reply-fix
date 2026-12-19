@@ -393,6 +393,27 @@ class AIReplyTestEndpointTests(unittest.TestCase):
     def headers(self):
         return {'Authorization': f'Bearer {self.token}'}
 
+    def test_test_dialog_replays_supplied_turns_only(self):
+        from utils import ai_memory
+        ai_memory.preview(self.db, 'acc-test', 'live', {'current':'真实会话占位'})
+        previous = [{'question':'要苹果版本', 'answer':'支持苹果手机'}]
+        data = {'message':'刚才的版本多少钱', 'history':previous, 'settings':{'ai_enabled':True}}
+        response = _mock_response(200, {'choices':[{'finish_reason':'stop','message':{'content':'测试答复'}}]})
+        with mock.patch('ai_reply_engine.requests.post',return_value=response) as post:
+            result = self.client.post('/ai-reply-test/acc-test',headers=self.headers(),json=data)
+            self.assertEqual(result.status_code,200)
+            prompt = post.call_args.kwargs['json']['messages'][-1]['content']
+            self.assertIn('要苹果版本',prompt)
+            self.assertIn('支持苹果手机',prompt)
+            self.assertNotIn('真实会话占位',prompt)
+            self.assertEqual(prompt.count('刚才的版本多少钱'),1)
+            self.assertEqual(ai_memory.preview(self.db,'acc-test','live')['current'],'真实会话占位')
+            for history in (previous * 51,[{'role':'system','content':'unexpected'}]):
+                res = self.client.post('/ai-reply-test/acc-test',headers=self.headers(),json={**data,'history':history})
+                self.assertEqual(res.status_code,400)
+            self.assertEqual(post.call_count,1)
+        self.assertEqual(self.db.conn.execute("SELECT count(*) FROM ai_conversations WHERE cookie_id='acc-test'").fetchone()[0],0)
+
     def test_unsaved_form_settings_are_used_without_persisting_or_writing_conversations(self):
         ok_resp = _mock_response(200, {
             'choices': [{
