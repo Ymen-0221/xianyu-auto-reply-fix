@@ -165,6 +165,63 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(self.client.delete(url,headers=self.seller).status_code,200)
         self.assertIsNone(self.client.get(url,headers=self.seller).json()['context'])
 
+    def test_browser_clear_at_first_available_instant(self):
+        from playwright.sync_api import sync_playwright
+        from utils import ai_memory
+        self.db.save_cookie('shop', 'synthetic', self.uid)
+        ai_memory.preview(self.db, 'shop', 'chat', dict(current='模拟对话', history=[], summary=[], time=1))
+        static = self.root / 'static'
+        html = (static / 'index.html').read_text(encoding='utf8')
+        panel = html[html.index('<div class="modal fade" id="memoryPreview"'):html.index('<!-- AI回复配置模态框 -->')]
+        shell = """<!doctype html><meta charset="utf-8">
+            <link rel="stylesheet" href="/bootstrap.min.css">
+            <div id="memoryOptions"></div><input id="memory-enabled"><div id="aiReplyConfigModal"></div>
+            <script>const chatCurrentChatId='chat', chatCurrentCookieId='shop', apiBase='';
+                const getAuthToken=()=>'seller', showToast=()=>{};</script>
+            <script src="/bootstrap.bundle.min.js"></script><script src="/ai-memory.js"></script>"""
+
+        def route_handler(route):
+            req = route.request
+            path = req.url.removeprefix('http://memory.test')
+            if path == '/':
+                return route.fulfill(content_type='text/html', body=shell + panel)
+            if path in ('/bootstrap.bundle.min.js','/bootstrap.min.css'):
+                return route.fulfill(path=static / 'lib/bootstrap' / path[1:])
+            if path == '/ai-memory.js':
+                return route.fulfill(path=static / 'js/ai-memory.js')
+            if not path.startswith('/api/chat/ai-memory?'):
+                return route.fulfill(status=404)
+            res = self.client.request(req.method, path, headers={'Authorization': req.headers['authorization']})
+            route.fulfill(status=res.status_code, content_type='application/json', body=res.text)
+
+        with sync_playwright() as pw:
+            if not Path(pw.chromium.executable_path).is_file():
+                self.skipTest('Chromium not installed')
+            browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
+            page = browser.new_page(viewport={'width':360, 'height':780})
+            page.set_default_timeout(5500)
+            page.route('**/*', route_handler)
+            page.on('dialog',lambda d: d.accept())
+            page.goto('http://memory.test/')
+            shown, content = page.evaluate("""async () => {
+                let shown = false;
+                memoryPreview.addEventListener('shown.bs.modal', () => shown = true);
+                await aiMemory.inspect();
+                const state = [shown, memoryContent.textContent];
+                memoryClear.click();
+                return state;
+            }""")
+            self.assertTrue(shown)
+            self.assertIn('模拟对话', content)
+            page.wait_for_selector('#memoryPreview', state='hidden')
+            self.assertIsNone(ai_memory.preview(self.db,'shop','chat'))
+            self.assertEqual(page.text_content('#memoryContent'), '')
+            page.wait_for_function("() => !document.body.classList.contains('modal-open')")
+            page.evaluate('aiMemory.inspect()')
+            page.wait_for_selector('#memoryClear:enabled')
+            self.assertIn('暂无最近的模型请求', page.text_content('#memoryContent'))
+            browser.close()
+
     def test_browser_group_editor_and_override(self):
         from playwright.sync_api import sync_playwright
         static = self.root / 'static'

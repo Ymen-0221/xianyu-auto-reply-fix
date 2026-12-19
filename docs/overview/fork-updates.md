@@ -32,7 +32,7 @@
 | 用户组、个人权限与注册默认组 | utils/access_control.py、db_manager.py、reply_server.py、XianyuAutoAsync.py、auto_*_task.py、utils/notification_dispatcher.py、static/index.html、static/js/app.js、static/js/user-permissions.js、tests/test_user_permissions.py | 验证默认组注册、既有用户迁移、组增删改、换组与个人例外、管理权限隔离、旧会话与外部授权、自动任务及浏览器。新增路由或后台任务时同步核对权限映射。 |
 | 用户组下拉框布局 | static/css/admin.css、tests/test_user_permissions.py | 加载实际合并样式，检查注册默认组、用户组筛选及权限弹窗的箭头留白。窄屏长组名不超出容器。 |
 | 注册验证码收件提醒 | static/register.html | 在桌面和手机上模拟发送注册验证码，确认输入框下方的垃圾邮件箱提示在发送前、倒计时中和允许重发后都可见。 |
-| AI 会话记忆与多轮测试 | utils/ai_memory.py、chat_event_hub.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、utils/access_control.py、static/index.html、static/js/ai-memory.js、static/js/app.js、tests/test_ai_memory.py、tests/test_ai_reply_engine.py、tests/test_user_permissions.py | 用临时数据库与模拟模型验证连发、乱序与平台重发、自动回复回推、人工和规则回复、截断与摘要、商品隔离、清除、权限、过期请求、发送失败和补查降级。浏览器检查配置保存、连续测试和上下文预览。 |
+| AI 会话记忆与多轮测试 | utils/ai_memory.py、chat_event_hub.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、utils/access_control.py、static/index.html、static/js/ai-memory.js、static/js/app.js、tests/test_ai_memory.py、tests/test_ai_reply_engine.py、tests/test_user_permissions.py | 用临时数据库与模拟模型验证连发、乱序与平台重发、自动回复回推、人工和规则回复、截断与摘要、商品隔离、清除、权限、过期请求、发送失败和补查降级。浏览器检查配置保存、连续测试、上下文预览。弹窗动画结束后方可清除，确认后立即移除旧文字，重开不显示旧记忆。 |
 
 ### AI 对话记忆升级与回滚
 

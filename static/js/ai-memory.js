@@ -2,7 +2,7 @@
 const aiMemory = (() => {
     const el = id => document.getElementById(id);
     const defaults = { enabled:true, manual:true, rules:true, merge:true, summary:true, remote:false, separate_items:true };
-    let turns = [], generation = 0, previewRequest = 0;
+    let turns = [], generation = 0, previewRequest = 0, previewOpen = false;
 
     function updateControls() {
         const on = el('memory-enabled').checked;
@@ -59,7 +59,8 @@ const aiMemory = (() => {
 
     async function inspect() {
         const account = chatCurrentCookieId, chat = chatCurrentChatId;
-        if (!account || !chat) return;
+        if (!account || !chat || previewOpen) return;
+        previewOpen = true;
         const requestId = ++previewRequest;
         const active = () => requestId === previewRequest && account === chatCurrentCookieId && chat === chatCurrentChatId;
         const url = apiBase + '/api/chat/ai-memory?' + new URLSearchParams({cookie_id:account,chat_id:chat});
@@ -69,6 +70,10 @@ const aiMemory = (() => {
         const clear = el('memoryClear');
         box.textContent = '正在读取…';
         clear.disabled = true;
+        // Bootstrap ignores hide() until the opening transition is complete.
+        const shown = new Promise(resolve => {
+            el('memoryPreview').addEventListener('shown.bs.modal', resolve, {once:true});
+        });
         modal.show();
         try {
             const res = await fetch(url,{headers,cache:'no-store'});
@@ -81,6 +86,8 @@ const aiMemory = (() => {
                 '近期对话\n' + (context.history.join('\n') || '无'),
                 '本轮买家消息\n' + context.current
             ].join('\n\n') : '暂无最近的模型请求。启用 AI 后，实际触发的对话会显示在这里。';
+            await shown;
+            if (!active()) return;
             clear.disabled = false;
             clear.onclick = async () => {
                 if (!active() || !confirm('清除当前会话所有商品的 AI 记忆？聊天记录会保留，后续 AI 不再使用清除前的内容。')) return;
@@ -88,9 +95,12 @@ const aiMemory = (() => {
                 try {
                     const r = await fetch(url,{headers,method:'DELETE'});
                     if (!r.ok) throw new Error();
+                    if (!active()) return;
+                    box.replaceChildren();
                     modal.hide();
                     showToast('已清除当前会话的 AI 记忆，聊天记录已保留','success');
                 } catch {
+                    if (!active()) return;
                     clear.disabled = false;
                     showToast('清除记忆失败，请重试','danger');
                 }
@@ -106,6 +116,7 @@ const aiMemory = (() => {
         el('aiReplyConfigModal').addEventListener('hidden.bs.modal',resetTrial);
         el('memoryPreview').addEventListener('hidden.bs.modal',() => {
             previewRequest++;
+            previewOpen = false;
             el('memoryContent').replaceChildren();
             el('memoryClear').onclick = null;
         });
