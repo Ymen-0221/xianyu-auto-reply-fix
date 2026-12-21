@@ -11283,8 +11283,8 @@ async def _publish_product_to_account(
         publish_succeeded = True
         if published_item_id and normalized_sku_config:
             try:
-                rows = sku_delivery.collect_payload({'sku_config':normalized_sku_config},published_item_id,trusted=True)
-                sku_delivery.remember(db_manager,cleaned_account_id,published_item_id,rows)
+                rows = sku_delivery.collect_payload({'sku_config':normalized_sku_config},published_item_id,trusted=True,priced=True)
+                sku_delivery.remember(db_manager,cleaned_account_id,published_item_id,rows,priced=True)
             except Exception:
                 logger.warning('商品已发布，SKU 缓存未更新，可通过商品同步重新读取')
         item_url = _build_published_item_url(published_item_id)
@@ -15731,6 +15731,12 @@ def ai_product_config(account: str, item: str, current_user=Depends(get_current_
 @app.put('/api/ai-product/config')
 def save_ai_product(account: str, item: str, data: ai_product.Knowledge, current_user=Depends(get_current_user)):
     return _product_response(ai_product.save,current_user['user_id'],
+                             _ensure_cookie_access(account,current_user),item.strip(),data)
+
+
+@app.post('/api/ai-product/quote')
+def trial_ai_price(account: str, item: str, data: ai_product.PriceTrial, current_user=Depends(get_current_user)):
+    return _product_response(ai_product.trial_quote,current_user['user_id'],
                              _ensure_cookie_access(account,current_user),item.strip(),data)
 
 

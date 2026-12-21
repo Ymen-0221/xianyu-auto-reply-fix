@@ -21,7 +21,7 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(ai_reply_engine, 'ai_reply_engine', self.engine))
         self.model = self.enterContext(patch.object(self.engine, '_dispatch_api_call', return_value='模拟回复'))
         with self.db.conn:
-            for table in ['ai_product_reviewed','ai_product_knowledge','chat_messages','ai_conversations','ai_memory_reset','ai_reply_pauses']:
+            for table in ['sku_catalog','item_info','ai_product_reviewed','ai_product_knowledge','chat_messages','ai_conversations','ai_memory_reset','ai_reply_pauses']:
                 self.db.conn.execute('DELETE FROM '+table)
         if hasattr(self.db,'_ai_previews'):
             self.db._ai_previews.clear()
@@ -333,3 +333,61 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.model.return_value='可以在安卓上玩'
         await self.process('试玩版支持安卓吗')
         self.assertEqual(self.live.send_msg.await_args.args[-1],'可以在安卓上玩')
+
+    async def test_exact_sku_quote_overrides_old_history_and_faq(self):
+        self.set_product(prices=[dict(name='单机',price='129'),dict(name='单机+联机',alias='联机',price='359')],
+                         answers=[dict(question='联机多少钱',answer='联机是129元')])
+        self.add('联机只要129元','AI')
+        for text,answer in [('联机多少钱','单机+联机 359 元。'),
+                            ('129是联机价格嘛','129 元对应单机，单机+联机是 359 元。'),
+                            ('那单机呢','单机 129 元。'),
+                            ('129能拍联机版吗','129 元对应单机，单机+联机是 359 元。')]:
+            await self.process(text)
+            self.assertEqual(self.live.send_msg.await_args.args[-1],answer)
+            self.assertEqual(memory.preview(self.db,'acc','c')['source'],'SKU 报价')
+        self.model.assert_not_called()
+        self.model.return_value='联机价格为129元'
+        await self.process('联机支持几个人')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'单机+联机 359 元。')
+        self.model.return_value='可两人一起玩'
+        await self.process('联机在哪开启')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'可两人一起玩')
+
+    async def test_catalog_name_only_then_exact_cents_and_change_before_send(self):
+        from utils import sku_delivery as sku
+        self.db.save_item_info('acc','i',{'title':'模拟软件','price':'129'})
+        groups=[[dict(name='版本',value=v)] for v in ('基础','基础+管理')]
+        sku.remember(self.db,'acc','i',groups)
+        await self.process('管理多少钱')
+        self.assertIn('确认',self.live.send_msg.await_args.args[-1])
+        self.assertNotIn('129',self.live.send_msg.await_args.args[-1])
+        sku.remember(self.db,'acc','i',list(zip(groups,['129.00','359.90'])),priced=True)
+        await self.process('我要带管理的')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'基础+管理 359.9 元。')
+        self.model.assert_not_called()
+        await self.process('管理有什么功能')
+        self.assertIn('基础+管理：359.9元',self.prompt())
+        self.assertNotIn('商品参考价格',self.prompt())
+        await self.process('多少钱')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'基础+管理 359.9 元。')
+        self.live.send_msg.reset_mock()
+        async def change(**kwargs):
+            if kwargs.get('message_source')=='ai':
+                sku.remember(self.db,'acc','i',list(zip(groups,['129','399'])),priced=True)
+            return {}
+        self.live._apply_message_filters.side_effect=change
+        await self.process('管理怎么卖')
+        self.live.send_msg.assert_not_awaited()
+
+    async def test_unknown_multi_spec_never_uses_reference_or_buyer_price(self):
+        self.db.save_item_info('acc','i',{'title':'模拟软件','price':'129'})
+        with self.db.conn:
+            self.db.conn.execute("update item_info set is_multi_spec=1,item_price='129' where cookie_id='acc' and item_id='i'")
+        await self.process('129是旗舰版吗')
+        self.assertIn('确认',self.live.send_msg.await_args.args[-1])
+        self.assertNotIn('129',self.live.send_msg.await_args.args[-1])
+        self.model.assert_not_called()
+        self.model.return_value='价格是129元'
+        await self.process('介绍一下功能')
+        self.assertNotIn('商品参考价格',self.prompt())
+        self.assertIn('确认',self.live.send_msg.await_args.args[-1])

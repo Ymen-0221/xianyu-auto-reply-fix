@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, model_
 from utils.external_delivery import evaluate_rule_trigger_access
 from utils.notification_dispatcher import dispatch_account_notifications
 from utils.product_sku import MAX_SKU_COMBINATIONS
+from utils.ai_item_context import _price
 
 
 def initialize(cursor):
@@ -23,6 +24,8 @@ def initialize(cursor):
     cursor.execute('''CREATE TABLE IF NOT EXISTS sku_catalog (
         owner INTEGER NOT NULL, account TEXT NOT NULL, item TEXT NOT NULL,
         specs TEXT NOT NULL, PRIMARY KEY(owner, account, item))''')
+    if 'prices' not in {r[1] for r in cursor.execute('PRAGMA table_info(sku_catalog)')}:
+        cursor.execute("ALTER TABLE sku_catalog ADD COLUMN prices TEXT NOT NULL DEFAULT '[]'")
     cursor.execute('''CREATE TABLE IF NOT EXISTS sku_alerts (
         owner INTEGER NOT NULL, account TEXT NOT NULL, item TEXT NOT NULL, kind TEXT NOT NULL,
         identity TEXT NOT NULL, message TEXT NOT NULL, created INTEGER NOT NULL,
@@ -103,7 +106,7 @@ def parse_object(value):
     return value if isinstance(value, dict) else {}
 
 
-def extract(value):
+def extract_priced(value):
     """Only accept structured, concrete combinations. Do not infer a Cartesian product."""
     data = parse_object(value)
     config = parse_object(data.get('sku_config') or data.get('skuConfig'))
@@ -115,7 +118,8 @@ def extract(value):
                 values = item.get('values') if isinstance(item,dict) else None
                 if isinstance(values,list) and len(values) == len(names):
                     try:
-                        yield [Spec(name=p.get('name'),value=v) for p,v in zip(names,values)]
+                        specs = [Spec(name=p.get('name'),value=v) for p,v in zip(names,values)]
+                        yield specs, _price(item.get('price'))
                     except (AttributeError, ValueError):
                         continue
     for field in ('itemSkuList','skuList','skuItems'):
@@ -128,13 +132,19 @@ def extract(value):
             props = item.get('propertyList') or item.get('properties')
             if isinstance(props,list) and 1 <= len(props) <= 2:
                 try:
-                    yield [Spec(name=p.get('propertyText') or p.get('name'),
-                                value=p.get('valueText') or p.get('value')) for p in props]
+                    specs = [Spec(name=p.get('propertyText') or p.get('name'),
+                                  value=p.get('valueText') or p.get('value')) for p in props]
+                    yield specs, _price(item.get('priceInCent'), cents=True)
                 except (AttributeError, ValueError):
                     continue
 
 
-def collect_payload(payload, item, *, trusted=False):
+def extract(value):
+    for specs, _ in extract_priced(value):
+        yield specs
+
+
+def collect_payload(payload, item, *, trusted=False, priced=False):
     """Read known item containers only, never recommendations from other products."""
     result = {}
     data = parse_object(payload)
@@ -152,24 +162,32 @@ def collect_payload(payload, item, *, trusted=False):
         for obj in [node,*containers,parse_object(node.get('skuInfo'))]:
             if item_id(obj) and str(item_id(obj)) != str(item):
                 continue
-            for specs in extract(obj):
+            for specs, amount in extract_priced(obj):
                 try:
-                    result[signature(specs)] = [s.model_dump() for s in specs]
+                    key = signature(specs)
+                    group, amounts = result.setdefault(key, ([s.model_dump() for s in specs], set()))
+                    if amount is not None:
+                        amounts.add(amount)
                 except ValueError:
                     continue
-    return list(result.values())[:MAX_SKU_COMBINATIONS]
+    rows = list(result.values())[:MAX_SKU_COMBINATIONS]
+    if priced:
+        return [(group, next(iter(amounts)) if len(amounts)==1 else None) for group, amounts in rows]
+    return [group for group, _ in rows]
 
 
-def remember(db, account, item, rows):
+def remember(db, account, item, rows, *, priced=False):
     if not rows:
         return
+    # A single write keeps prices in the same order as their exact combinations.
+    groups, prices = zip(*rows) if priced else (rows, [])
     with db.lock, db.conn:
-        db.conn.execute('''INSERT OR REPLACE INTO sku_catalog(owner,account,item,specs)
-            SELECT user_id,id,?,? FROM cookies WHERE id=? AND user_id IS NOT NULL''',
-            (item, json.dumps(rows,ensure_ascii=False), account))
+        db.conn.execute('''INSERT OR REPLACE INTO sku_catalog(owner,account,item,specs,prices)
+            SELECT user_id,id,?,?,? FROM cookies WHERE id=? AND user_id IS NOT NULL''',
+            (item, json.dumps(groups,ensure_ascii=False), json.dumps(prices), account))
 
 
-async def capture_response(response, item):
+async def capture_response(response, item, *, priced=False):
     """Inspect only same-platform detail responses already requested by normal sync."""
     try:
         url = urlsplit(response.url)
@@ -183,7 +201,7 @@ async def capture_response(response, item):
         content = await response.text()
         if len(content)>3000000:
             return []
-        return collect_payload(content,item)
+        return collect_payload(content,item,priced=priced)
     except Exception:
         return []
 

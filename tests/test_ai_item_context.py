@@ -25,7 +25,7 @@ class AIItemContextTests(unittest.TestCase):
         self.assertEqual(rows[1]['price'], '45.60')
         info = build_ai_item_info({'item_detail': json.dumps(config), 'item_price': '12.30-45.60'})
         prompt = format_ai_item_context(info)
-        self.assertIn('12.30-45.60', prompt)
+        self.assertNotIn('12.30-45.60', prompt)
         self.assertIn('版本: 专业：45.60元', prompt)
         self.assertIn('库存0', prompt)
         self.assertIn('未明确规格时先询问', prompt)

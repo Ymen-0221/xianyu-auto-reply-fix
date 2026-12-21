@@ -7617,7 +7617,7 @@ Cookie数量: {cookie_count}
                             item_info['item_detail_parsed'] = json.loads(item_info['item_detail'])
                         except:
                             item_info['item_detail_parsed'] = {}
-                    logger.info(f"item_info: {item_info}")
+                    logger.debug("已读取商品资料")
                     return item_info
                 return None
 

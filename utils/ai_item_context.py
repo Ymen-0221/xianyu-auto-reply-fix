@@ -1,6 +1,7 @@
 """构建可读商品上下文，仅提取已知描述和规格字段。"""
 
 import json
+import re
 from decimal import Decimal, InvalidOperation
 
 
@@ -33,7 +34,10 @@ def _price(value, cents=False):
     try:
         if value is None or isinstance(value, bool):
             return None
-        number = Decimal(str(value)) / (100 if cents else 1)
+        raw = str(value).strip()
+        if not re.fullmatch(r'\d{1,10}' if cents else r'\d{1,8}(?:\.\d{1,2})?',raw):
+            return None
+        number = Decimal(raw) / (100 if cents else 1)
         if not number.is_finite() or number < 0:
             return None
         return format(number, '.2f')
@@ -102,7 +106,8 @@ def build_ai_item_info(raw):
 def format_ai_item_context(info):
     lines = [
         f"商品标题: {str(info.get('title') or '未知')[:200]}",
-        f"商品参考价格: {info.get('price', '未知')}",
+        ('多规格商品，展示价不可用于报价。' if info.get('sku_rows') or info.get('is_multi_spec')
+         else f"商品参考价格: {info.get('price', '未知')}"),
         f"商品描述: {readable_description(info.get('desc'))}",
     ]
     if info.get('ai_prompt'):
@@ -115,6 +120,6 @@ def format_ai_item_context(info):
             quantity = f"库存{row['quantity']}" if row.get('quantity') is not None else '库存未知'
             lines.append(f"- {row['spec']}：{price}，{quantity}")
     if rows or info.get('is_multi_spec'):
-        lines.append('规格报价规则：买家未明确规格时先询问；只使用对应规格的已知价格，不能把参考价用于所有规格。')
+        lines.append('规格报价规则：买家未明确规格时先询问；只使用对应规格的已知价格。当前规格价优先于历史聊天、买家猜测和旧问答，单款与组合款不能混用。')
         lines.append('缺少规格价格或库存时说明尚需确认，不编造信息；库存为0的规格不要推荐下单。')
     return '\n'.join(lines)

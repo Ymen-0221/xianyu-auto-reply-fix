@@ -10094,7 +10094,7 @@ class XianyuLive:
             # 复用正常商品同步的详情响应，不额外向平台请求。
             def capture(response):
                 if len(captures)<8 and 'detail' in response.url.lower():
-                    captures.append(asyncio.create_task(sku_delivery.capture_response(response,item_id)))
+                    captures.append(asyncio.create_task(sku_delivery.capture_response(response,item_id,priced=True)))
             if hasattr(page,'on'):
                 page.on('response',capture)
             # 闲鱼页面有持续后台请求，networkidle 几乎永远等不到；用 domcontentloaded
@@ -10185,8 +10185,9 @@ class XianyuLive:
                         done,pending = await asyncio.wait(captures,timeout=0.35)
                         for task in pending:
                             task.cancel()
-                        rows = max((t.result() for t in done if not t.cancelled()),key=len,default=[])
-                        sku_delivery.remember(db_manager,self.cookie_id,item_id,rows)
+                        rows = max((t.result() for t in done if not t.cancelled()),
+                                   key=lambda result:(len(result),sum(p is not None for _,p in result)),default=[])
+                        sku_delivery.remember(db_manager,self.cookie_id,item_id,rows,priced=True)
                 except Exception:
                     logger.debug('本次详情同步未更新 SKU 列表')
                 await self._release_detail_page(page, force_reset=force_reset)
@@ -10218,9 +10219,9 @@ class XianyuLive:
                     continue
 
                 try:
-                    sku_rows = sku_delivery.collect_payload(item,item_id,trusted=True)
+                    sku_rows = sku_delivery.collect_payload(item,item_id,trusted=True,priced=True)
                     if sku_rows:
-                        sku_delivery.remember(db_manager,self.cookie_id,item_id,sku_rows)
+                        sku_delivery.remember(db_manager,self.cookie_id,item_id,sku_rows,priced=True)
                 except Exception:
                     logger.debug('本次商品列表同步未更新 SKU 缓存')
                 # 构造商品详情数据

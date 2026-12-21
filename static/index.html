@@ -5772,6 +5772,18 @@
           <form id="knowledgeForm" hidden>
             <div class="fw-semibold" id="knowledgeItem"></div>
             <div class="text-muted small mb-3" id="knowledgeScope"></div>
+            <div class="d-flex align-items-center justify-content-between mb-1 gap-2">
+              <h6 class="fw-semibold mb-0">SKU 报价</h6>
+              <button type="button" id="addOffer" class="btn btn-sm btn-outline-primary"><i class="bi bi-plus-lg me-1"></i>添加规格</button>
+            </div>
+            <p class="small text-muted mb-2">手填价格优先，仅影响 AI 回复。平台改价后请同步修改，清空后使用同步价。缺价时会说明需卖家确认。</p>
+            <div id="skuOffers"></div>
+            <div class="input-group mt-2">
+              <input type="text" id="priceQuery" class="form-control" maxlength="200" placeholder="输入买家的问法，例如「专业版多少钱？」" aria-label="模拟询价">
+              <button type="button" class="btn btn-outline-primary" id="tryPrice">试算报价</button>
+            </div>
+            <div id="pricePreview" class="form-text" role="status"></div>
+            <hr>
             <label for="trialUrl" class="form-label fw-semibold">公开试玩链接</label>
             <input id="trialUrl" class="form-control" type="url" maxlength="800" pattern="https://.+" placeholder="https://…" autocomplete="off">
             <div class="form-text">买家明确索取试玩时，AI 直接发出此地址。仅填写可公开分享的固定链接，切勿填写带密码或临时授权的地址。留空时会说明暂无链接。指定商品、关键词和默认回复仍优先于 AI。</div>

@@ -130,6 +130,80 @@ class ProductTests(IsolatedDatabaseMixin,unittest.TestCase):
         self.assertTrue(self.db.import_backup(full))
         self.assertEqual(product.read(self.db,'shop','A')[2].trial_url,self.url)
 
+    def test_price_preview_does_not_save_and_revision_protects_legacy_page(self):
+        from utils import sku_delivery as sku
+        sku.remember(self.db,'shop','A',[[dict(name='类型',value=x)] for x in ('初级','初级+进阶')])
+        query=self.path.replace('config','quote')
+        offers=[dict(name='初级',price='89'),dict(name='初级+进阶',price='189.50',alias='进阶')]
+        payload=dict(prices=offers,question='89是进阶的价格吗')
+        before=self.db.conn.total_changes
+        reply=self.client.post(query,json=payload)
+        self.assertEqual(reply.json()['reply'],'89 元对应初级，初级+进阶是 189.5 元。')
+        self.assertEqual(before,self.db.conn.total_changes)
+        self.assertEqual(self.client.get(self.path).json()['config']['prices'],[])
+        self.assertEqual(self.client.post(query.replace('shop','outside'),json=payload).status_code,403)
+        self.assertEqual(self.client.post(query,json=payload,headers={'Authorization':''}).status_code,401)
+        config=dict(prices=offers,revision=0)
+        self.assertEqual(self.client.put(self.path,json=config).status_code,200)
+        self.assertEqual(self.client.put(self.path,json=config).status_code,400)
+        self.assertEqual(len(self.client.put(self.path,json=dict(revision=1)).json()['prices']),2)
+        self.assertEqual(self.client.get(self.path.replace('shop','second')).json()['config']['prices'],[])
+        self.assertFalse(self.client.get(self.path.replace('item=A','item=B')).json()['sku_prices'])
+        for bad in ('NaN','-1','1.099','1e5','0.',''):
+            config=dict(revision=2,prices=[dict(name='初级',price=bad)])
+            self.assertEqual(self.client.put(self.path,json=config).status_code,422)
+        config=dict(revision=2,prices=[dict(name='初级',price='129',alias='初级+进阶')])
+        self.assertEqual(self.client.put(self.path,json=config).status_code,400)
+        with self.db.conn:
+            self.db.conn.execute('UPDATE user_permissions SET overrides=? WHERE user_id=?',
+                                 (json.dumps({'items':False}),self.owner))
+        self.assertEqual(self.client.post(query,json=payload).status_code,403)
+
+    def test_catalog_price_fields_scope_conflicts_and_backup(self):
+        from utils import ai_pricing as price, sku_delivery as sku
+        details={'data':{'itemId':'A','skuInfo':{'skuList':[
+            {'properties':[{'name':'套餐','value':'月版'}],'priceInCent':'2990'},
+            {'properties':[{'name':'套餐','value':'年版'}],'priceInCent':'19900'},
+            {'properties':[{'name':'套餐','value':'年版'}],'priceInCent':'12900'},
+            {'properties':[{'name':'套餐','value':'季版'}],'price':'7990'}]}}}
+        self.assertEqual(sku.collect_payload(details,'B',priced=True),[])
+        rows=sku.collect_payload(details,'A',priced=True)
+        sku.remember(self.db,'shop','A',rows,priced=True)
+        expected=[dict(name='月版',price='29.9'),dict(name='年版',price=''),dict(name='季版',price='')]
+        self.assertEqual(price.catalog(self.db,'shop','A'),(True,expected))
+        self.assertEqual(self.client.get(self.path).json()['sku_prices'],expected)
+        old=self.db.export_backup(self.owner)
+        self.assertTrue(self.db.import_backup(old,self.owner))
+        self.assertEqual(price.catalog(self.db,'shop','A')[1],expected)
+        with self.db.conn:
+            self.db.conn.execute("UPDATE cookies SET user_id=? WHERE id='shop'",(self.other,))
+        self.assertEqual(price.catalog(self.db,'shop','A')[1],[])
+        cfg={'sku_config':{'properties':[{'name':'颜色'},{'name':'型号'}],
+             'items':[dict(values=['浅蓝','小号'],price='29.95')]}}
+        self.assertEqual(sku.collect_payload(cfg,'A',trusted=True,priced=True)[0][1],'29.95')
+
+    def test_price_followup_ambiguity_and_non_price_questions(self):
+        from utils import ai_pricing as price
+        rows=[price.Variant('基础','129'),price.Variant('基础+管理','359')]
+        for question in ('管理多少钱','带管理的怎么卖','管理要多少','管理价格','基础+管理什么价','管理是359吗'):
+            self.assertEqual(price.quote(rows,question,[]),'基础+管理 359 元。',question)
+        for question in ('129是管理的价格吗','管理是129吗','129包括管理吗','129可以开管理吗'):
+            self.assertEqual(price.quote(rows,question,[]),'129 元对应基础，基础+管理是 359 元。',question)
+        for question in ('怎么安装','管理怎么开启','管理能用30天吗','管理支持安卓13吗','管理能开2个吗','支持多少人','可以试用吗'):
+            self.assertIsNone(price.quote(rows,question,[]),question)
+        self.assertEqual(price.quote(rows,'管理呢',[dict(role='user',content='基础怎么卖')]),'基础+管理 359 元。')
+        self.assertEqual(price.quote(rows,'多少钱',[dict(role='user',content='【其他商品】基础')]),'基础 129 元，基础+管理 359 元。')
+        self.assertEqual(price.quote(rows,'基础多少钱',[]),'基础 129 元。')
+        self.assertEqual(price.quote(rows,'多少钱',[]),'基础 129 元，基础+管理 359 元。')
+        self.assertEqual(price.quote(rows,'129是哪个版本',[]),'基础 129 元。')
+        self.assertEqual(price.quote(rows,'不要管理的多少钱',[]),'基础 129 元，基础+管理 359 元。')
+        history=[dict(role='user',content='129是管理价吗'),dict(role='assistant',content='对的')]
+        self.assertEqual(price.quote(rows,'你确定吗？',history),'129 元对应基础，基础+管理是 359 元。')
+        self.assertEqual(price.quote(rows,'129吗',history),'129 元对应基础，基础+管理是 359 元。')
+        rows.append(price.Variant('增强+管理','499'))
+        self.assertEqual(price.quote(rows,'管理多少钱',[]),'基础+管理 359 元，增强+管理 499 元。')
+        self.assertEqual(price.quote(rows,'基础多少钱',[]),'基础 129 元。')
+
     def test_validation(self):
         for url in ('http://example.invalid','https://u:p@example.invalid','https://example.invalid/?token=x',
                     'https://example.invalid/?%74oken=x','https://example.invalid/ a','https://localhost'):
@@ -165,6 +239,8 @@ class ProductTests(IsolatedDatabaseMixin,unittest.TestCase):
         self.add('支持双人联机','手动',item=None)
         self.add('试玩链接有吗')
         self.add('我去找一下','AI')
+        from utils import sku_delivery as sku
+        sku.remember(self.db,'shop','A',[[dict(name='套餐',value=v)] for v in ('单机','单机+联机')])
         from playwright.sync_api import sync_playwright
         from urllib.parse import urlsplit
         errors=[]
@@ -209,6 +285,13 @@ class ProductTests(IsolatedDatabaseMixin,unittest.TestCase):
                 currentItemsPage=1; displayCurrentPageItems()""")
             page.click('[data-product-item="A"]')
             page.fill('#trialUrl',self.url)
+            entries=page.locator('#skuOffers > div')
+            entries.nth(0).get_by_label('AI 报价（元）').fill('129')
+            entries.nth(1).get_by_label('AI 报价（元）').fill('359')
+            entries.nth(1).get_by_label('简称').fill('联机')
+            page.fill('#priceQuery','129是联机价吗')
+            page.click('#tryPrice')
+            page.locator('#pricePreview').filter(has_text='129 元对应单机，单机+联机是 359 元。').wait_for()
             page.click('#draftList button')
             self.assertEqual(page.input_value('#approvedAnswers textarea'),'支持双人联机')
             for width in (1360,375):
@@ -225,6 +308,7 @@ class ProductTests(IsolatedDatabaseMixin,unittest.TestCase):
             page.locator('#trialList').get_by_text('商品经验',exact=True).click()
             page.wait_for_selector('#approvedAnswers input')
             self.assertEqual(page.input_value('#trialUrl'),self.url)
+            self.assertEqual(entries.nth(1).get_by_label('AI 报价（元）').input_value(),'359')
             self.assertTrue(page.is_hidden('#answerSuggestions'))
             page.click('#knowledgeBack')
             page.evaluate("chatInputBox.value='草稿'")

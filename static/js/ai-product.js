@@ -46,7 +46,7 @@ window.aiProduct = (() => {
         for (const id of ['knowledgeForm','knowledgeSave','knowledgeBack','trialList','trialPending','trialSuggestion'])
             el(id).hidden = true;
         el('knowledgeForm').reset();
-        for (const id of ['knowledgeItem','knowledgeScope','trialList','productTopics','draftList','approvedAnswers','trialSuggestion'])
+        for (const id of ['knowledgeItem','knowledgeScope','trialList','productTopics','draftList','approvedAnswers','trialSuggestion','skuOffers','pricePreview'])
             el(id).replaceChildren();
     }
     async function load(title,action) {
@@ -65,7 +65,76 @@ window.aiProduct = (() => {
             if (id===epoch) el('knowledgeLoading').textContent = '';
         }
     }
-    function changed() { dirty = true; note(); }
+    let trial = 0;
+    function changed(e) {
+        ++trial;
+        el('pricePreview').textContent = '';
+        if (e?.target !== el('priceQuery')) { dirty = true; note(); }
+    }
+
+    function addOffer(row={}, synced=null) {
+        const card = make('div','border rounded p-2 mb-2');
+        const line = make('div','row g-2 align-items-end');
+        const field = (title, value, hint, length) => {
+            const label = make('label','col-12 col-sm mb-0 small',title);
+            const box = make('input','form-control form-control-sm mt-1');
+            box.setAttribute('aria-label',title);
+            box.placeholder = hint;
+            box.value = value || '';
+            box.maxLength = length;
+            label.append(box);
+            line.append(label);
+            return box;
+        };
+        const name = field('规格名称',row.name || synced?.name,'与商品规格一致',303);
+        const alias = field('简称',row.alias,'选填',60);
+        const price = field('AI 报价（元）',row.price,synced?.price ? '同步价 '+synced.price : '暂无同步价',11);
+        price.inputMode = 'decimal';
+        price.type = 'number';
+        price.min = '0';
+        price.max = '99999999.99';
+        price.step = '0.01';
+        name.required = true;
+        name.readOnly = Boolean(synced);
+        price.required = !synced || !!alias.value;
+        alias.oninput = () => { price.required = !synced || !!alias.value.trim(); };
+        const actions = make('div','col-auto');
+        actions.append(button(synced?'清空':'移除',() => {
+            if (synced) {
+                price.value = alias.value = '';
+                price.required = false;
+            } else card.remove();
+            changed();
+        },'outline-secondary'));
+        line.append(actions);
+        card.append(line);
+        el('skuOffers').append(card);
+        if (!synced && !row.name) { changed(); name.focus(); }
+    }
+    function readOffers() {
+        const offers = [];
+        for (const card of el('skuOffers').children) {
+            const [name,alias,price] = card.querySelectorAll('input');
+            for (const box of [name,alias,price]) if (!box.reportValidity()) return null;
+            if (price.value) offers.push({name:name.value.trim(),alias:alias.value.trim(),price:price.value});
+        }
+        return offers;
+    }
+    async function tryPrice() {
+        const prices = readOffers(), question = el('priceQuery').value.trim();
+        if (!selected || !prices) return;
+        if (!question) { el('priceQuery').focus(); return; }
+        const id = ++trial, request = epoch;
+        const preview = el('pricePreview');
+        preview.textContent = '正在试算…';
+        try {
+            const result = await api('quote',selected.params,'POST',{prices,question});
+            if (id===trial && request===epoch) preview.textContent =
+                result.reply ? '试算结果 · '+result.reply : '未触发 SKU 报价。试算不会调用模型或发送消息。';
+        } catch (e) {
+            if (id===trial && request===epoch) preview.textContent = e.message;
+        }
+    }
     function count() {
         el('answerCount').textContent = rows().childElementCount+' / 30';
         el('addAnswer').disabled = rows().childElementCount>=30;
@@ -107,6 +176,12 @@ window.aiProduct = (() => {
             el('knowledgeItem').textContent = title;
             el('knowledgeScope').textContent = account+' · 商品 '+item+
                 (result.ai_enabled ? ' · AI 回复已开启' : ' · AI 回复未开启，请在账号管理中启用');
+            const synced = new Map(result.sku_prices.map(r => [r.name,r]));
+            for (const row of config.prices) {
+                addOffer(row,synced.get(row.name));
+                synced.delete(row.name);
+            }
+            for (const row of synced.values()) addOffer({},row);
             el('trialUrl').value = config.trial_url;
             if (suggestion) {
                 el('trialSuggestion').hidden = false;
@@ -138,8 +213,10 @@ window.aiProduct = (() => {
     async function save(event) {
         event.preventDefault();
         if (!selected || busy) return;
+        const prices = readOffers();
+        if (!prices) return;
         const payload = {
-            revision:selected.revision,trial_url:el('trialUrl').value.trim(),
+            prices,revision:selected.revision,trial_url:el('trialUrl').value.trim(),
             answers:Array.from(rows().children,row => ({
                 question:row.querySelector('input').value.trim(),answer:row.querySelector('textarea').value.trim()
             }))
@@ -233,6 +310,11 @@ window.aiProduct = (() => {
             if (b) open(b.dataset.productAccount,b.dataset.productItem);
         });
         el('chatKnowledge').onclick = () => open(chatCurrentCookieId,chatCurrentItemId);
+        el('addOffer').onclick = () => addOffer();
+        el('tryPrice').onclick = tryPrice;
+        el('priceQuery').onkeydown = event => {
+            if (event.key==='Enter' && !event.isComposing) { event.preventDefault(); tryPrice(); }
+        };
         el('knowledgeForm').oninput = changed;
         el('knowledgeForm').onsubmit = save;
         el('addAnswer').onclick = () => add();

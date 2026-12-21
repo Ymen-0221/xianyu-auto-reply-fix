@@ -35,6 +35,13 @@
 | AI 会话记忆与多轮测试 | utils/ai_memory.py、chat_event_hub.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、utils/access_control.py、static/index.html、static/js/ai-memory.js、static/js/app.js、tests/test_ai_memory.py、tests/test_ai_reply_engine.py、tests/test_user_permissions.py | 用临时数据库与模拟模型验证连发、乱序与平台重发、自动回复回推、人工和规则回复、截断与摘要、商品隔离、清除、权限、过期请求、发送失败和补查降级。浏览器检查配置保存、连续测试、上下文预览。弹窗动画结束后方可清除，确认后立即移除旧文字，重开不显示旧记忆。 |
 | 按商品和 SKU 严格发货 | utils/sku_delivery.py、utils/relist_store.py、utils/access_control.py、db_manager.py、XianyuAutoAsync.py、reply_server.py、static/index.html、static/js/app.js、static/js/sku-delivery.js、tests/test_sku_delivery.py、tests/test_auto_relist.py、tests/test_external_delivery_control.py、tests/test_product_publish_reliability.py | 在隔离库验证账号和商品隔离、订单详情冲突、单规格和双规格、延时修改、模拟无副作用、卡密预占和确认、预警去重、权限、同步和发布、续售、备份恢复。用模拟 WebSocket 验证月卡和年卡分别消费，未知规格无法发货。用 Chromium 检查桌面与手机配置界面。 |
 | 同商品经验、试玩选答和人工跟进 | utils/ai_product.py、utils/relist_store.py、utils/access_control.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{ai-product,ai-memory,app}.js、tests/test_ai_product.py、tests/test_ai_memory.py、tests/test_auto_relist.py | 隔离库验证不同账号和商品、权限、历史重置、人工草稿审核、主题阈值、补发与取消、发送失败、配置变更、备份和续售。Chromium 模拟核对手机与桌面保存、待办跳转和草稿隔离。 |
+| AI 按 SKU 报价与试算 | utils/ai_pricing.py、utils/ai_product.py、utils/ai_item_context.py、utils/sku_delivery.py、XianyuAutoAsync.py、ai_reply_engine.py、db_manager.py、reply_server.py、static/index.html、static/js/ai-product.js、tests/test_ai_item_context.py、tests/test_ai_memory.py、tests/test_ai_product.py | 验证展示价隔离、元分转换、组合与简称、反问纠错、同会话追问、缺价、错误历史、过期拦截、权限、备份和浏览器试算。核对现有 SKU 发货规则不受影响。 |
+
+### AI 规格报价升级与回滚
+
+- 在「商品管理 → 商品经验 → SKU 报价」查看同步规格，填写公开元价和可选简称，最多 100 条手填配置。手填价优先，清空后回到同步价。手填配置不会跟随平台改价，调价、改名或续售后需核对。仅供 AI 选答，不修改平台商品或发货绑定。试算使用当前表单和该商品的同步数据，单轮、无模型、无保存、无消息发送。指定商品、关键词和默认回复的优先级保持不变。
+- 平台结构化 priceInCent 按分转换，发布配置 price 按元读取。仅按同账号同商品的具体规格匹配。来源数值不明、同一组合价格冲突或缺价时不拿展示价兜底。旧缓存只有规格名，可重新同步或手动补全。历史订单的实付金额不参与报价。进入 AI 后，询价、报价反问和可识别的追问按规格表直接回复，模型和旧公开问答里的金额另做检查。短语匹配有局限，复杂问法应试算并复核。
+- 无新依赖。启动增量增加 sku_catalog.prices 列，存储与规格顺序对应的价格列表。商品经验的 prices 字段跟随既有备份、账号清理与续售策略。回滚先暂停相关 AI，备份最新状态并另存手填价格。旧版商品经验禁止未知字段，切回前在隔离副本验证移除 ai_product_knowledge.config 的 prices 字段并保留其余内容，确认后应用到需回退的配置。可保留新增表列。不要用旧库覆盖新消息和订单。
 
 ### 同商品经验与试玩跟进升级及回滚
 

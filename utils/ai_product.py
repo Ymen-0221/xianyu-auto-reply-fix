@@ -6,7 +6,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
-from utils import ai_memory
+from utils import ai_memory, ai_pricing
 from utils.ai_pause import _id, _known
 
 
@@ -132,6 +132,7 @@ class Knowledge(BaseModel):
     revision: StrictInt = Field(ge=0,le=2**53-1)
     trial_url: str = Field(default='',max_length=800)
     answers: list[Answer] = Field(default_factory=list,max_length=30)
+    prices: list[ai_pricing.Offer] = Field(default_factory=list,max_length=100)
 
     @field_validator('trial_url')
     @classmethod
@@ -146,6 +147,7 @@ class Knowledge(BaseModel):
 
     @model_validator(mode='after')
     def unique(self):
+        ai_pricing.validate(self.prices)
         if len({normalized(r.question) for r in self.answers}) != len(self.answers):
             raise ValueError('请合并相同问题')
         return self
@@ -164,13 +166,39 @@ def read(db, account, item, owner=None):
         return row[0],row[1] or item,Knowledge.model_validate_json(row[2]) if row[2] else Knowledge(revision=0)
 
 
+class PriceTrial(BaseModel):
+    model_config = ConfigDict(extra='forbid',str_strip_whitespace=True)
+    question: str = Field(min_length=1,max_length=200)
+    prices: list[ai_pricing.Offer] = Field(max_length=100)
+
+
+def checked_catalog(db,owner,account,item,prices):
+    multi,synced = ai_pricing.catalog(db,account,item,owner)
+    names = {ai_pricing.key(row['name']) for row in synced}
+    if any(row.alias and ai_pricing.key(row.alias) in names for row in prices):
+        raise ValueError('简称与已有商品规格重复')
+    return multi,synced
+
+
+def trial_quote(db,owner,account,item,data):
+    read(db,account,item,owner)
+    ai_pricing.validate(data.prices)
+    multi,synced = checked_catalog(db,owner,account,item,data.prices)
+    variants = ai_pricing.combine(synced,data.prices)
+    result = ai_pricing.quote(variants,ai_memory.clean(data.question),[]) if multi or variants else None
+    return {'reply':result}
+
+
 def save(db,owner,account,item,data):
     with db.lock,db.conn:
         db.conn.execute('BEGIN IMMEDIATE')
         _,_,old = read(db,account,item,owner)
         if data.revision != old.revision:
             raise ValueError('已在其他页面保存，请重新打开后修改')
-        new = data.model_copy(update={'revision':old.revision+1})
+        # An already-open older admin page does not submit this field.
+        prices = data.prices if 'prices' in data.model_fields_set else old.prices
+        checked_catalog(db,owner,account,item,prices)
+        new = data.model_copy(update={'revision':old.revision+1, 'prices':prices})
         db.conn.execute('INSERT OR REPLACE INTO ai_product_knowledge VALUES (?,?,?,?,?)',
                         (owner,account,item,new.revision,new.model_dump_json()))
         return new.model_dump()
@@ -198,7 +226,8 @@ def topics(db,owner,account,item,exclude=''):
 
 def stamp(db,account,item):
     owner,_,config = read(db,account,item)
-    return owner,config.revision,bool(owner and db.access.allows(owner,'ai','items'))
+    return (owner,config.revision,bool(owner and db.access.allows(owner,'ai','items')),
+            ai_pricing.snapshot(db,account,item))
 
 
 def context_for(db,account,item,chat,opts):
@@ -345,7 +374,8 @@ def editor(db,owner,account,item):
     summarize=bool(opts['enabled'] and opts['summary'] and db.access.allows(owner,'chat'))
     todo,drafts=review(db,owner,account,item)
     known={normalized(r.question) for r in config.answers}
-    return dict(title=title,config=config.model_dump(),pending=todo,
+    _,synced=ai_pricing.catalog(db,account,item,owner)
+    return dict(title=title,config=config.model_dump(),pending=todo,sku_prices=synced,
                 topics=topics(db,owner,account,item) if summarize else {},
                 drafts=[r for r in drafts if normalized(r['question']) not in known][:8],
                 suggestion=suggested_url(db,owner,account,item) if not config.revision else '',
