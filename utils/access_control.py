@@ -97,10 +97,11 @@ class AccessControl:
         profile = self.profile(user_id)
         return bool(profile and all(k in profile['permissions'] for k in keys))
 
-    def for_cookie(self, cookie_id, key):
+    def for_cookie(self, cookie_id, key, *, expected_owner=None):
         with self.db.lock:
             owner = self.db.conn.execute('SELECT user_id FROM cookies WHERE id=?', (cookie_id,)).fetchone()
-            return bool(owner and self.allows(owner[0], key))
+            return bool(owner and (expected_owner is None or owner[0] == expected_owner)
+                        and self.allows(owner[0], key))
 
     def directory(self):
         """列表只取账号、卡券计数，不加载账号凭据和卡券内容。"""
@@ -198,7 +199,7 @@ MODULE_ROUTES = {
     'cards': 'cards',
     'delivery': 'delivery-rules delivery-logs api/external-delivery-requests',
     'notifications': 'notification-channels message-notifications notification-templates',
-    'chat': 'api/chat send-message',
+    'chat': 'api/chat send-message send-image',
     'blacklist': 'api/blacklist',
     'external': 'api/external-tokens api/external',
 }
@@ -256,6 +257,9 @@ def authorize(request, profile, *, external=False):
     allowed = set(profile['permissions'])
     if external:
         required.add('external')
+        # 后台共用的账号选择器和公开设置不影响外部账号读取的权限要求。
+        if path in ('/cookies/details', '/system-settings'):
+            required.add('accounts')
     if path == '/upload-image' and not allowed.intersection({'reply', 'cards', 'chat', 'publish', 'items'}):
         raise HTTPException(403, '没有图片上传权限')
     if required - allowed:

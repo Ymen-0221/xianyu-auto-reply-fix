@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -225,10 +226,10 @@ class DeliveryRuleItemBindingTest(unittest.TestCase):
     def test_api_create_and_partial_update_delivery_rules(self):
         """API 创建纯商品ID规则、局部更新保留原 item_id 与清空校验均符合预期。"""
         fake_user = {"user_id": self.user_a, "username": "alice", "is_admin": False}
-        self.server.app.dependency_overrides[self.server.get_current_user] = lambda: fake_user
-        self.addCleanup(lambda: self.server.app.dependency_overrides.pop(self.server.get_current_user, None))
-
-        client = TestClient(self.server.app)
+        session = secrets.token_urlsafe(24)
+        fake_user["timestamp"] = time.time()
+        self.enterContext(mock.patch.object(self.server, "SESSION_TOKENS", {session: fake_user}))
+        client = TestClient(self.server.app, headers={"Authorization": f"Bearer {session}"})
         self.addCleanup(client.close)
 
         # 1. 空 keyword + 空 item_id -> 400

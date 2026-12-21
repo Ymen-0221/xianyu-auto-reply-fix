@@ -147,6 +147,48 @@ class AccessTests(unittest.TestCase):
         self.assertFalse(live._feature_enabled('ai'))
 
 
+    def test_external_scope_and_member_permissions_are_both_required(self):
+        scopes = ['accounts:read', 'cards:read', 'cards:write', 'delivery:read',
+                  'delivery:write', 'messages:read', 'messages:send', 'products:read']
+        headers = {'X-API-Token': self.db.create_external_api_token(self.uid, 'test', scopes)['token']}
+        group = self.create('external')
+        self.assign(group)
+        for path in ['/cookies/details', '/system-settings', '/cards', '/delivery-rules',
+                     '/api/chat/sessions?cookie_id=shop&remote=false', '/items']:
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path, headers=headers).status_code, 403)
+        for path in ['/send-image', '/send-message']:
+            for auth in [self.seller, headers]:
+                self.assertEqual(self.client.post(path, json={}, headers=auth).status_code, 403)
+        self.assertEqual(self.client.get('/items/duplicates', headers=self.seller).status_code, 403)
+        self.db.save_cookie('shop', 'synthetic', self.uid)
+        manager = mock.Mock()
+        manager.get_cookie_status.return_value = True
+        with mock.patch.object(self.server.cookie_manager, 'manager', manager), \
+             mock.patch.object(self.server, '_build_live_runtime_status', return_value={}):
+            # 普通会话的共享选择器仅返回最少信息。
+            self.assertEqual(self.client.get('/cookies/details', headers=self.seller).json(),
+                             [{'id': 'shop', 'enabled': True, 'remark': ''}])
+            self.assign(group, accounts=True)
+            response = self.client.get('/cookies/details', headers=headers)
+            self.assertEqual(response.status_code, 200)
+            row = response.json()[0]
+            self.assertEqual((row['id'], row['value'], row['username']), ('shop', '', ''))
+            self.assign(group, accounts=True, external=False)
+            self.assertEqual(self.client.get('/cookies/details', headers=headers).status_code, 403)
+
+    def test_card_with_generated_rule_checks_live_delivery_permission_first(self):
+        scopes = ['cards:write', 'delivery:write']
+        headers = {'X-API-Token': self.db.create_external_api_token(self.uid, 'test', scopes)['token']}
+        data = dict(name='模拟卡券', type='text', text_content='模拟内容', generate_delivery_rule=True)
+        self.assign(self.initial, delivery=False)
+        for auth in [self.seller, headers]:
+            self.assertEqual(self.client.post('/cards', json=data, headers=auth).status_code, 403)
+        self.assertFalse(self.db.get_all_cards(self.uid))
+        self.assign(self.initial)
+        self.assertEqual(self.client.post('/cards', json=data, headers=headers).status_code, 200)
+        self.assertEqual(len(self.db.get_all_cards(self.uid)), 1)
+
     def test_chat_memory_requires_both_features_and_ownership(self):
         from utils import ai_memory
         self.db.save_cookie('shop','synthetic',self.uid)

@@ -36,6 +36,16 @@
 | 按商品和 SKU 严格发货 | utils/sku_delivery.py、utils/relist_store.py、utils/access_control.py、db_manager.py、XianyuAutoAsync.py、reply_server.py、static/index.html、static/js/app.js、static/js/sku-delivery.js、tests/test_sku_delivery.py、tests/test_auto_relist.py、tests/test_external_delivery_control.py、tests/test_product_publish_reliability.py | 在隔离库验证账号和商品隔离、订单详情冲突、单规格和双规格、延时修改、模拟无副作用、卡密预占和确认、预警去重、权限、同步和发布、续售、备份恢复。用模拟 WebSocket 验证月卡和年卡分别消费，未知规格无法发货。用 Chromium 检查桌面与手机配置界面。 |
 | 同商品经验、试玩选答和人工跟进 | utils/ai_product.py、utils/relist_store.py、utils/access_control.py、ai_reply_engine.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{ai-product,ai-memory,app}.js、tests/test_ai_product.py、tests/test_ai_memory.py、tests/test_auto_relist.py | 隔离库验证不同账号和商品、权限、历史重置、人工草稿审核、主题阈值、补发与取消、发送失败、配置变更、备份和续售。Chromium 模拟核对手机与桌面保存、待办跳转和草稿隔离。 |
 | AI 按 SKU 报价与试算 | utils/ai_pricing.py、utils/ai_product.py、utils/ai_item_context.py、utils/sku_delivery.py、XianyuAutoAsync.py、ai_reply_engine.py、db_manager.py、reply_server.py、static/index.html、static/js/ai-product.js、tests/test_ai_item_context.py、tests/test_ai_memory.py、tests/test_ai_product.py | 验证展示价隔离、元分转换、组合与简称、反问纠错、同会话追问、缺价、错误历史、过期拦截、权限、备份和浏览器试算。核对现有 SKU 发货规则不受影响。 |
+| 上游新接口与后台发布对账的权限适配 | utils/access_control.py、reply_server.py、publish_reconcile_task.py、static/index.html、tests/test_user_permissions.py、tests/test_publish_reconcile.py、tests/test_verification_screenshot_freshness.py | 外部授权同时检查有效功能权限与 Token 范围。检查账号摘要与后台选择器、图片与文本客服权限、卡券联动建规则、撤权及账号移交后的对账、超时确认后的 SKU 独立报价。验证截图测试在独立库建用户，保留实际授权流程。 |
+| 新版外部授权的测试适配 | tests/test_delivery_rule_item_binding.py、tests/test_item_sync_jobs.py、tests/test_external_delivery_control.py | 用临时会话验证发货规则增改，模拟商品任务时断言 products:read。后台专属接口和匿名请求返回 401，共用接口对缺少对应读取范围的订单授权返回 403。 |
+
+### 2026-12-21 同步上游主分支
+
+本次从自有 e487752 与上游的共同基点 dcc3600 核对，合入上游 778fbe9（v2.2.0 后第 9 个提交）。新增商品查重、发布中断对账、外部授权范围、图片发送、验证截图状态提示及按完成时间筛选小红花。正式版更新检查沿用原策略。
+
+- 两侧重叠文件为 db_manager.py、reply_server.py、static/index.html、static/js/app.js 与 tests/test_publish_manage_and_external_scopes.py。保留表内已有定制与全部历史改动。上游对账只确认发布结果，不自动重发。重启对账在同步前和回填前核对发布权限、账号启用状态与归属，提交超时补查前复核发布授权。
+- 外部账号摘要和系统公开设置需账号管理权限，客服图文需在线客服权限。创建卡券时联动生成规则另需发货权限。保留后台共用账号选择器及 SMTP 隔离。
+- 本次没有新增表列、依赖或部署配置。回滚前另存状态，切回上次已验证版本。旧版本不支持本次新增接口及授权范围，回退前暂停使用新增范围的外部集成。保留最新业务数据，不恢复旧库覆盖增量。
 
 ### AI 规格报价升级与回滚
 

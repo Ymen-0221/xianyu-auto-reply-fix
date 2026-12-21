@@ -620,9 +620,14 @@ class ExternalDeliveryControlTests(unittest.TestCase):
         self.assertEqual(list_resp.status_code, 200)
         self.assertNotIn(full_token, list_resp.text)
 
-        # 2) 双向鉴权隔离：外部 Token 不能访后台接口；后台 Session Token 不能访外部接口
-        self.assertEqual(self.client.get('/delivery-rules', headers={'Authorization': f'Bearer {full_token}'}).status_code, 401)
-        self.assertEqual(self.client.get('/cards', headers={'Authorization': f'Bearer {full_token}'}).status_code, 401)
+        # 2) 纯后台接口仅接受会话。共用接口要求独立的读取范围，默认订单授权不包含它们。
+        headers = {'Authorization': f'Bearer {full_token}'}
+        self.assertEqual(self.client.get('/backup/export', headers=headers).status_code, 401)
+        for path, scope in [('/delivery-rules', 'delivery:read'), ('/cards', 'cards:read')]:
+            self.assertEqual(self.client.get(path).status_code, 401)
+            denied = self.client.get(path, headers=headers)
+            self.assertEqual(denied.status_code, 403)
+            self.assertIn(scope, denied.json()['detail'])
         self.assertEqual(
             self.client.get(f'/api/external/orders/{order_id}/delivery-status', headers=self.admin_headers()).status_code,
             401,

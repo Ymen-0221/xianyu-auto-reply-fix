@@ -1156,6 +1156,9 @@ def get_current_user_optional(user_info: Optional[Dict[str, Any]] = Depends(veri
 def get_user_log_prefix(user_info: Dict[str, Any] = None) -> str:
     """获取用户日志前缀"""
     if user_info:
+        ext_tok = user_info.get('external_token_id')
+        if ext_tok:
+            return f"【{user_info['username']}#{user_info['user_id']} ext_tok={ext_tok}】"
         return f"【{user_info['username']}#{user_info['user_id']}】"
     return "【系统】"
 
@@ -1245,9 +1248,11 @@ def require_user_or_external_scope(required_scope: str):
                 raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
             if not token_has_scope(token_info, required_scope):
                 raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
-            authorize(request, db_manager.access.profile(token_info['user_id']), external=True)
+            profile = db_manager.access.profile(token_info['user_id'])
+            authorize(request, profile, external=True)
             return {
                 'user_id': token_info['user_id'],
+                'permissions': profile['permissions'],
                 'username': token_info.get('username') or f"user_{token_info['user_id']}",
                 'is_admin': False,
                 'auth_type': 'external_token',
@@ -1464,7 +1469,15 @@ logger.info("Web服务器启动，文件日志收集器已初始化")
 @app.on_event("startup")
 async def start_scheduled_task_checker():
     """应用启动时开启定时任务检查协程"""
-    # 发布队列是内存态，进程重启后队列丢失；把残留的待发布/发布中/待重试记录标记为失败，避免僵尸记录
+    # 先快照重启前遗留的「发布中且无 item_id」记录（必须在 cleanup 之前），
+    # 供对账任务对这份快照做有限次只读对账，避免误伤当前进程正在正常发布的任务。
+    try:
+        interrupted_snapshot = db_manager.snapshot_interrupted_publish_logs()
+    except Exception as snapshot_exc:
+        interrupted_snapshot = []
+        logger.error(f"快照中断发布记录失败: {snapshot_exc}")
+
+    # 再把遗留的待发布/发布中/待重试记录标失败（「发布中」标「可能已发布，请核对」）。
     try:
         orphaned = db_manager.cleanup_orphaned_publish_logs()
         if orphaned:
@@ -1476,6 +1489,12 @@ async def start_scheduled_task_checker():
     asyncio.create_task(auto_relist_task_loop())
     asyncio.create_task(sku_delivery.monitor(db_manager))
     logger.info("定时任务调度器已启动")
+    try:
+        from publish_reconcile_task import publish_reconcile_loop
+        asyncio.create_task(publish_reconcile_loop(interrupted_snapshot))
+        logger.info("发布中断对账任务已启动")
+    except Exception as exc:
+        logger.error(f"发布中断对账任务启动失败: {exc}")
     try:
         from auto_rate_task import auto_rate_task_loop
         asyncio.create_task(auto_rate_task_loop())
@@ -2682,7 +2701,7 @@ _INSECURE_SEND_API_KEYS = frozenset({
 })
 
 class SendMessageRequest(BaseModel):
-    api_key: str
+    api_key: Optional[str] = None
     cookie_id: str
     chat_id: str
     to_user_id: str
@@ -2712,10 +2731,172 @@ def verify_api_key(api_key: str) -> bool:
         return False
 
 
+MAX_SEND_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_SEND_IMAGE_B64_CHARS = (MAX_SEND_IMAGE_BYTES * 4) // 3 + 1024
+
+
+class SendImageRequest(BaseModel):
+    api_key: Optional[str] = None
+    cookie_id: str
+    chat_id: str
+    to_user_id: str
+    image_data: str  # base64 或 data URI
+
+
+def _decode_and_validate_send_image(raw_image_data: str) -> Tuple[Optional[bytes], Optional[str]]:
+    """解析并校验 /send-image 提交的 base64 / data URI 图片数据。"""
+    import base64
+    import io
+    from PIL import Image
+
+    image_data = (raw_image_data or "").strip()
+    if not image_data:
+        return None, "参数 image_data 不能为空"
+
+    if image_data.startswith("data:"):
+        if "," not in image_data:
+            return None, "图片数据格式错误"
+        image_data = image_data.split(",", 1)[1]
+
+    b64_payload = "".join(image_data.split())
+    if not b64_payload:
+        return None, "图片数据不能为空"
+    if len(b64_payload) > MAX_SEND_IMAGE_B64_CHARS:
+        return None, "图片大小超过限制（最大 10MB）"
+
+    try:
+        img_bytes = base64.b64decode(b64_payload, validate=True)
+    except Exception:
+        return None, "图片数据解码失败"
+
+    if not img_bytes:
+        return None, "图片数据不能为空"
+    if len(img_bytes) > MAX_SEND_IMAGE_BYTES:
+        return None, "图片大小超过限制（最大 10MB）"
+
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            img.verify()
+    except Exception:
+        return None, "无效的图片文件，请提供有效的图片数据"
+
+    return img_bytes, None
+
+
+@app.post('/send-image', response_model=SendMessageResponse)
+async def send_image_api(
+    request: SendImageRequest,
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:send')),
+):
+    """使用登录凭证（会话+API秘钥，或带 messages:send 的外部 Token）发送图片消息，仅允许操作当前用户自己的账号。"""
+    try:
+        # 清理所有参数中的换行符
+        def clean_param(param_str):
+            """清理参数中的换行符"""
+            if isinstance(param_str, str):
+                return param_str.replace('\\n', '').replace('\n', '')
+            return param_str
+
+        # 秘钥必须精确匹配，仅清理业务参数
+        cleaned_api_key = request.api_key
+        cleaned_cookie_id = clean_param(request.cookie_id)
+        cleaned_chat_id = clean_param(request.chat_id)
+        cleaned_to_user_id = clean_param(request.to_user_id)
+
+        # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
+        # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验。
+        is_external = current_user.get('auth_type') == 'external_token'
+        if not is_external:
+            if not cleaned_api_key:
+                logger.warning("API秘钥为空")
+                return SendMessageResponse(success=False, message="API秘钥不能为空")
+            if not verify_api_key(cleaned_api_key):
+                logger.warning("API秘钥验证失败")
+                return SendMessageResponse(success=False, message="API秘钥验证失败")
+
+        # 验证必需参数不能为空
+        required_params = {
+            'cookie_id': cleaned_cookie_id,
+            'chat_id': cleaned_chat_id,
+            'to_user_id': cleaned_to_user_id,
+            'image_data': request.image_data,
+        }
+        for param_name, param_value in required_params.items():
+            if not param_value:
+                logger.warning(f"必需参数 {param_name} 为空")
+                return SendMessageResponse(success=False, message=f"参数 {param_name} 不能为空")
+
+        # 必须在黑名单查询、图片解码、实例查找和发送之前验证账号归属。
+        cleaned_cookie_id = _ensure_cookie_access(cleaned_cookie_id, current_user)
+
+        blacklist_hit = _get_blacklist_block_by_cookie(cleaned_cookie_id, cleaned_to_user_id)
+        if blacklist_hit:
+            block_message = _format_blacklist_block_message(blacklist_hit)
+            logger.warning(f"API发送图片被黑名单拦截: cookie_id={cleaned_cookie_id}, buyer_id={cleaned_to_user_id}, scope={blacklist_hit.get('scope')}")
+            return SendMessageResponse(success=False, message=block_message)
+
+        img_bytes, image_error = _decode_and_validate_send_image(request.image_data)
+        if image_error:
+            logger.warning(f"API发送图片数据校验失败: cookie_id={cleaned_cookie_id}, 原因: {image_error}")
+            return SendMessageResponse(success=False, message=image_error)
+
+        # 仅查找已经通过当前用户归属检查的账号实例
+        from XianyuAutoAsync import XianyuLive, ConnectionState
+        live_instance = XianyuLive.get_instance(cleaned_cookie_id)
+
+        if not live_instance:
+            logger.warning(f"账号实例不存在或未连接: {cleaned_cookie_id}")
+            return SendMessageResponse(success=False, message="账号实例不存在或未连接，请检查账号状态")
+
+        if live_instance.connection_state != ConnectionState.CONNECTED:
+            logger.warning(f"账号WebSocket连接状态异常: {cleaned_cookie_id}, 状态: {live_instance.connection_state}")
+            return SendMessageResponse(success=False, message=f"账号WebSocket连接状态异常({live_instance.connection_state.value})，请等待重连")
+
+        if not live_instance.ws:
+            logger.warning(f"账号WebSocket对象不存在: {cleaned_cookie_id}")
+            return SendMessageResponse(success=False, message="账号WebSocket连接未就绪，请等待重连")
+
+        import tempfile
+
+        image_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp.write(img_bytes)
+                image_path = tmp.name
+            result = await _run_live_instance_on_manager_loop(
+                cleaned_cookie_id,
+                lambda: live_instance.send_image_from_file(
+                    live_instance.ws, cleaned_chat_id, cleaned_to_user_id, image_path),
+                timeout=60,
+            )
+        finally:
+            if image_path:
+                try:
+                    os.remove(image_path)
+                except OSError:
+                    pass
+
+        if result:
+            log_with_user('info', f"API成功发送图片: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)
+            return SendMessageResponse(success=True, message="图片发送成功")
+        return SendMessageResponse(success=False, message="图片发送失败")
+
+    except HTTPException as e:
+        cookie_id_for_log = clean_param(request.cookie_id) if 'clean_param' in locals() else request.cookie_id
+        to_user_id_for_log = clean_param(request.to_user_id) if 'clean_param' in locals() else request.to_user_id
+        logger.warning(f"API发送图片被拒绝: {cookie_id_for_log} -> {to_user_id_for_log}, 原因: {mask_sensitive_text(e.detail)}")
+        raise
+    except Exception as e:
+        cookie_id_for_log = clean_param(request.cookie_id) if 'clean_param' in locals() else request.cookie_id
+        to_user_id_for_log = clean_param(request.to_user_id) if 'clean_param' in locals() else request.to_user_id
+        logger.error(f"API发送图片异常: {cookie_id_for_log} -> {to_user_id_for_log}, 错误: {mask_sensitive_text(e)}")
+        return SendMessageResponse(success=False, message="发送图片失败，请稍后重试")
+
+
 @app.post('/send-message', response_model=SendMessageResponse)
 async def send_message_api(
     request: SendMessageRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:send')),
 ):
     """使用登录凭证和API秘钥发送消息，仅允许操作当前用户自己的账号。"""
     try:
@@ -2733,21 +2914,22 @@ async def send_message_api(
         cleaned_to_user_id = clean_param(request.to_user_id)
         cleaned_message = clean_param(request.message)
 
-        # 验证API秘钥不能为空
-        if not cleaned_api_key:
-            logger.warning("API秘钥为空")
-            return SendMessageResponse(
-                success=False,
-                message="API秘钥不能为空"
-            )
-
-        # 验证API秘钥
-        if not verify_api_key(cleaned_api_key):
-            logger.warning("API秘钥验证失败")
-            return SendMessageResponse(
-                success=False,
-                message="API秘钥验证失败"
-            )
+        # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
+        # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验，行为不变。
+        is_external = current_user.get('auth_type') == 'external_token'
+        if not is_external:
+            if not cleaned_api_key:
+                logger.warning("API秘钥为空")
+                return SendMessageResponse(
+                    success=False,
+                    message="API秘钥不能为空"
+                )
+            if not verify_api_key(cleaned_api_key):
+                logger.warning("API秘钥验证失败")
+                return SendMessageResponse(
+                    success=False,
+                    message="API秘钥验证失败"
+                )
 
         # 验证必需参数不能为空
         required_params = {
@@ -3248,6 +3430,9 @@ PUBLIC_READABLE_SYSTEM_SETTING_KEYS = frozenset({
     'show_default_login_info',
     'login_captcha_enabled',
     'message_debounce_delay',
+    'risk_control_night_mode_enabled',
+    'risk_control_night_start_hour',
+    'risk_control_night_end_hour',
 })
 
 ADMIN_MUTABLE_SYSTEM_SETTING_KEYS = frozenset({
@@ -4949,12 +5134,17 @@ def list_cookies(current_user: Dict[str, Any] = Depends(require_user_or_external
 
 
 @app.get("/cookies/details")
-def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取所有Cookie的详细信息（包括值和状态）"""
+def get_cookies_details(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
+    """获取所有Cookie的详细信息（包括值和状态）。
+
+    外部 API Token 路径不返回 username 明文与 Cookie 首尾片段，只暴露账号 id、启停状态、
+    备注、has_cookie_value、has_password 与运行状态等。
+    """
     if cookie_manager.manager is None:
         return []
 
     user_cookies = _get_user_cookies_map(current_user)
+    is_external = current_user.get('auth_type') == 'external_token'
 
     if 'accounts' not in current_user['permissions']:
         return [{'id': cid, 'remark': '', 'enabled': cookie_manager.manager.get_cookie_status(cid)}
@@ -4975,7 +5165,7 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
 
         result.append({
             'id': cookie_id,
-            'value': mask_cookie_value(cookie_value),
+            'value': '' if is_external else mask_cookie_value(cookie_value),
             'has_cookie_value': bool(cookie_value),
             'enabled': cookie_enabled,
             'auto_confirm': auto_confirm,
@@ -4983,7 +5173,7 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
             'auto_red_flower': auto_red_flower,
             'remark': remark,
             'status_note': status_note,
-            'username': username,
+            'username': '' if is_external else username,
             'has_password': has_password,
             'pause_duration': cookie_details.get('pause_duration', 10) if cookie_details else 10,
             'runtime_status': _build_live_runtime_status(cookie_id),
@@ -5696,23 +5886,24 @@ def _get_latest_password_login_session_for_account(
     target_account_id = str(account_id)
     matched_sessions = []
 
-    for session in password_login_sessions.values():
+    for sid, session in password_login_sessions.items():
         if str(session.get('account_id')) != target_account_id:
             continue
         if user_id is not None and session.get('user_id') != user_id:
             continue
-        matched_sessions.append(session)
+        matched_sessions.append((sid, session))
 
     if not matched_sessions:
         return None
 
-    return max(
+    best_sid, best = max(
         matched_sessions,
-        key=lambda item: (
-            float(item.get('timestamp') or 0),
-            float(item.get('completed_at') or 0),
+        key=lambda pair: (
+            float(pair[1].get('timestamp') or 0),
+            float(pair[1].get('completed_at') or 0),
         ),
     )
+    return {**best, 'session_id': best_sid}
 
 
 def _is_timed_out_verification_risk_log(log: Optional[Dict[str, Any]]) -> bool:
@@ -6906,8 +7097,9 @@ async def check_password_login_status(
         
         session = password_login_sessions[session_id]
         
-        # 检查用户权限
-        if session['user_id'] != current_user['user_id']:
+        # 检查用户权限（管理员与会话所属用户均可查询进度，与验证截图查看权限对齐）
+        is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
+        if not is_admin and session['user_id'] != current_user['user_id']:
             return {'status': 'forbidden', 'message': '无权限访问该会话'}
         
         status = session['status']
@@ -7025,7 +7217,7 @@ async def get_account_face_verification_screenshot(
         username = current_user['username']
         
         # 如果是管理员，允许访问所有账号
-        is_admin = username == 'admin'
+        is_admin = bool(current_user.get('is_admin') or username == ADMIN_USERNAME)
         
         if not is_admin:
             cookie_info = db_manager.get_cookie_details(account_id)
@@ -7058,7 +7250,8 @@ async def get_account_face_verification_screenshot(
                 log_with_user('info', f"优先返回账号 {account_id} 当前登录会话的验证截图", current_user)
                 return {
                     'success': True,
-                    'screenshot': screenshot_info
+                    'screenshot': screenshot_info,
+                    'session_id': latest_password_login_session.get('session_id'),
                 }
 
             if session_status == 'failed':
@@ -7123,8 +7316,12 @@ async def get_account_face_verification_screenshot(
             log_with_user('warning', f"账号 {account_id} 截图不可用: {freshness_message}", current_user)
             return {'success': False, 'message': freshness_message}
         if freshness_status == 'stale':
-            log_with_user('info', f"账号 {account_id} 最新风控事件晚于历史截图，判定截图已过期，不展示", current_user)
-            return {'success': False, 'message': freshness_message}
+            # 截图可能已过期，仍返回供参考（附 stale 标记，前端提示），方便用户查看排查
+            screenshot_info = _build_face_verification_screenshot_info(account_id, latest_file)
+            screenshot_info['stale'] = True
+            screenshot_info['stale_message'] = freshness_message
+            log_with_user('info', f"账号 {account_id} 截图可能已过期，仍返回供参考", current_user)
+            return {'success': True, 'screenshot': screenshot_info, 'stale': True, 'stale_message': freshness_message}
 
         screenshot_info = _build_face_verification_screenshot_info(account_id, latest_file)
 
@@ -8695,8 +8892,8 @@ def get_default_notification_template(template_type: str, current_user: Dict[str
 # ------------------------- 系统设置接口 -------------------------
 
 @app.get('/system-settings')
-def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取系统设置（非管理员仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
+def get_system_settings(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
+    """获取系统设置（非管理员与外部 API Token 仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
     from db_manager import db_manager
     try:
         settings = db_manager.get_all_system_settings()
@@ -8704,7 +8901,10 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)
         settings['registration_enabled'] = 'true' if is_registration_enabled(settings.get('registration_enabled')) else 'false'
         settings['show_default_login_info'] = 'true' if is_show_login_info_enabled(settings.get('show_default_login_info')) else 'false'
 
-        is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
+        is_external = current_user.get('auth_type') == 'external_token'
+        is_admin = (not is_external) and bool(
+            current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME
+        )
         if not is_admin:
             return {
                 key: value
@@ -9670,8 +9870,71 @@ def update_keywords_with_item_id(cid: str, body: KeywordWithItemIdIn, current_us
     return {"msg": "updated", "count": len(keywords_to_save)}
 
 
+@app.get("/items/duplicates")
+def get_duplicate_items(scope: str = "all", current_user: Dict[str, Any] = Depends(get_current_user)):
+    """查询在售商品里标题重复的分组（用于排查重复上架）。
+    scope: all=标题重复（跨账号也算）；same_account=仅同一账号内标题重复。"""
+    normalized_scope = str(scope or "all").strip()
+    if normalized_scope not in {"all", "same_account"}:
+        raise HTTPException(status_code=400, detail="无效的 scope 参数，仅支持 all 或 same_account")
+
+    try:
+        user_id = current_user['user_id']
+        from db_manager import db_manager
+        user_cookies = db_manager.get_all_cookies(user_id)
+
+        all_items = []
+        for cookie_id in user_cookies.keys():
+            items = db_manager.get_items_by_cookie(cookie_id, listed_only=True)
+            for it in items:
+                title = str(it.get('item_title') or '').strip()
+                if not title:
+                    continue
+                all_items.append({
+                    'cookie_id': it.get('cookie_id'),
+                    'item_id': it.get('item_id'),
+                    'item_title': title,
+                })
+
+        dup_by_title = {}
+        if normalized_scope == "same_account":
+            by_key = {}
+            for it in all_items:
+                key = (it['cookie_id'], it['item_title'])
+                by_key.setdefault(key, []).append(it)
+            for (cid, title), lst in by_key.items():
+                if len(lst) > 1:
+                    dup_by_title.setdefault(title, []).extend(lst)
+        else:
+            by_title = {}
+            for it in all_items:
+                by_title.setdefault(it['item_title'], []).append(it)
+            for title, lst in by_title.items():
+                if len(lst) > 1:
+                    dup_by_title[title] = lst
+
+        duplicates = []
+        for title, lst in dup_by_title.items():
+            acct = {}
+            for x in lst:
+                acct[x['cookie_id']] = acct.get(x['cookie_id'], 0) + 1
+            duplicates.append({
+                'item_title': title,
+                'count': len(lst),
+                'accounts': acct,
+                'items': [{'cookie_id': x['cookie_id'], 'item_id': x['item_id']} for x in lst],
+            })
+        duplicates.sort(key=lambda x: (-x['count'], x['item_title']))
+        return {'total': len(duplicates), 'duplicates': duplicates}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"查询重复商品失败: {e}")
+        raise HTTPException(status_code=500, detail="查询重复商品失败")
+
+
 @app.get("/items/{cid}")
-def get_items_list(cid: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_items_list(cid: str, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取指定账号的商品列表"""
     if cookie_manager.manager is None:
         raise HTTPException(status_code=500, detail="CookieManager 未就绪")
@@ -10175,19 +10438,48 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
 
 # 卡券管理API
 @app.get("/cards")
-def get_cards(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）"""
+def get_cards(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:read'))):
+    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）。
+
+    外部 API Token 路径额外剥离卡密正文（data_content / text_content），只返回库存摘要，
+    避免把未发出的全部卡密整库明文暴露给外部脚本。
+    """
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         cards = db_manager.get_all_cards(user_id)
-        return [sanitize_card_for_response(card) for card in cards]
+        sanitized = [sanitize_card_for_response(card) for card in cards]
+        if current_user.get('auth_type') == 'external_token':
+            return [_summarize_card_for_external_token(card) for card in sanitized]
+        return sanitized
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _summarize_card_for_external_token(card: Dict[str, Any]) -> Dict[str, Any]:
+    """外部 Token 读取卡券：剥离明文正文，只返回元数据与库存摘要。"""
+    summarized = dict(card)
+    data_content = summarized.get('data_content')
+    text_content = summarized.get('text_content')
+    card_type = summarized.get('type')
+
+    if card_type == 'data':
+        remaining = sum(bool(line.strip()) for line in (data_content or '').splitlines())
+    elif card_type == 'text':
+        remaining = 1 if (text_content or '').strip() else 0
+    else:
+        remaining = None
+
+    summarized['remaining_stock'] = remaining
+    summarized['has_data_content'] = bool((data_content or '').strip())
+    summarized['has_text_content'] = bool((text_content or '').strip())
+    summarized.pop('data_content', None)
+    summarized.pop('text_content', None)
+    return summarized
+
+
 @app.post("/cards")
-def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """创建新卡券"""
     try:
         from db_manager import db_manager
@@ -10209,6 +10501,18 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
             if not card_data.get('spec_name') or not card_data.get('spec_value'):
                 raise HTTPException(status_code=400, detail="多规格卡券必须提供规格名称和规格值")
 
+        # 外部 Token 请求同步自动创建发货规则时，必须同时具备 delivery:write 权限，避免借 cards:write 跨权写规则
+        generate_delivery_rule = bool(card_data.get('generate_delivery_rule', False))
+        if generate_delivery_rule and not db_manager.access.allows(user_id, 'delivery'):
+            raise HTTPException(status_code=403, detail="未开通发货与发货规则权限")
+        if generate_delivery_rule and current_user.get('auth_type') == 'external_token':
+            external_scopes = set(current_user.get('external_scopes') or [])
+            if 'delivery:write' not in external_scopes:
+                raise HTTPException(
+                    status_code=403,
+                    detail="外部授权 API Token 缺少所需权限: delivery:write",
+                )
+
         card_id = db_manager.create_card(
             name=card_data.get('name'),
             card_type=card_data.get('type'),
@@ -10228,7 +10532,6 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
         )
 
         # 检查是否需要生成对应发货规则
-        generate_delivery_rule = card_data.get('generate_delivery_rule', False)
         if generate_delivery_rule:
             try:
                 # 生成发货规则
@@ -10247,6 +10550,8 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
 
         log_with_user('info', f"卡券创建成功: {card_name} (ID: {card_id})", current_user)
         return {"id": card_id, "message": "卡券创建成功"}
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"创建卡券失败: {card_data.get('name', '未知')} - {str(e)}", current_user)
         raise HTTPException(status_code=500, detail=str(e))
@@ -10270,7 +10575,7 @@ def get_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_us
 
 
 @app.put("/cards/{card_id}")
-def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """更新卡券"""
     try:
         from db_manager import db_manager
@@ -10435,7 +10740,7 @@ def simulate_sku_delivery(account: str, item: str, data: sku_delivery.Simulation
 
 
 @app.get("/delivery-rules")
-def get_delivery_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_delivery_rules(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:read'))):
     """获取发货规则列表"""
     try:
         from db_manager import db_manager
@@ -10558,7 +10863,7 @@ def _normalize_delivery_item_ids(value):
 
 
 @app.post("/delivery-rules")
-def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """创建新发货规则"""
     try:
         from db_manager import db_manager
@@ -10610,7 +10915,7 @@ def get_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(get_c
 
 
 @app.put("/delivery-rules/{rule_id}")
-def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """更新发货规则"""
     try:
         from db_manager import db_manager
@@ -10668,7 +10973,7 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
 
 
 @app.delete("/cards/{card_id}")
-def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """删除卡券"""
     try:
         from db_manager import db_manager
@@ -10685,7 +10990,7 @@ def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current
 
 
 @app.delete("/delivery-rules/{rule_id}")
-def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """删除发货规则"""
     try:
         from db_manager import db_manager
@@ -10795,7 +11100,7 @@ def reload_cache(current_user: Dict[str, Any] = Depends(get_current_user)):
 # ==================== 商品管理 API ====================
 
 @app.get("/items")
-def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取当前用户的所有商品信息"""
     try:
         # 只返回当前用户的商品信息
@@ -11161,6 +11466,19 @@ class PublishFailureHTTPException(HTTPException):
         self.failure_type = failure_type
 
 
+def _is_network_publish_error(exc) -> bool:
+    """判断是否为「网络层」异常（连接重置/超时等），这类异常下商品可能已发布成功。"""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    try:
+        import aiohttp
+        if isinstance(exc, aiohttp.ClientError):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 async def _publish_product_to_account(
     *,
     current_user: Dict[str, Any],
@@ -11251,23 +11569,48 @@ async def _publish_product_to_account(
 
         current_stage = "初始化发布会话"
         publisher_instance = ItemPublisher(cookies_str, cleaned_account_id, proxy_config=proxy_config)
+        # 发布前快照账号在售 item_id 集合，供「提交阶段网络异常」时按差集确认是否真发布成功
+        before_ids = db_manager.get_listed_item_ids(cleaned_account_id)
         async with publisher_instance as publisher:
-            publish_result = await publisher.publish_item(
-                title=cleaned_title,
-                description=cleaned_description,
-                images=image_payloads,
-                current_price=current_price_value,
-                original_price=original_price_value,
-                delivery_choice=delivery_choice,
-                post_price=post_price_value,
-                can_self_pickup=bool(can_self_pickup),
-                category_hint=category_hint,
-                sku_config=normalized_sku_config,
-            )
-            latest_cookies_str = publisher.cookies_str
-            published_item_id = publisher.extract_published_item_id(publish_result)
+            on_sale_reconciled = False
+            try:
+                publish_result = await publisher.publish_item(
+                    title=cleaned_title,
+                    description=cleaned_description,
+                    images=image_payloads,
+                    current_price=current_price_value,
+                    original_price=original_price_value,
+                    delivery_choice=delivery_choice,
+                    post_price=post_price_value,
+                    can_self_pickup=bool(can_self_pickup),
+                    category_hint=category_hint,
+                    sku_config=normalized_sku_config,
+                )
+                latest_cookies_str = publisher.cookies_str
+                published_item_id = publisher.extract_published_item_id(publish_result)
+            except Exception as publish_exc:
+                # 仅在真正「提交商品发布」阶段发生网络异常时，才按发布前后在售 item_id 差集
+                # 确认是否已发布成功，避免把前置步骤（传图/取类目）断网误判成发布成功。
+                if not _is_network_publish_error(publish_exc):
+                    raise
+                if publisher.current_step != "提交商品发布":
+                    raise
+                # 对账会发起一次额外的商品同步，权限和归属可能已在提交期间发生变化。
+                if not (db_manager.access.for_cookie(cleaned_account_id, 'publish', expected_owner=current_user['user_id'])
+                        and db_manager.access.allows(current_user['user_id'], *keys)):
+                    raise
+                from publish_reconcile_task import reconcile_publish_log_after_submit_network_error
+                latest_cookies_str = publisher.cookies_str or cookies_str
+                reconciled_item_id = await reconcile_publish_log_after_submit_network_error(
+                    created_log_id, cleaned_account_id, latest_cookies_str, cleaned_title, before_ids
+                )
+                if not reconciled_item_id:
+                    raise
+                published_item_id = reconciled_item_id
+                publish_result = {"_on_sale_reconciled": True, "item_id": reconciled_item_id}
+                on_sale_reconciled = True
 
-            if not publisher.is_success_response(publish_result):
+            if not on_sale_reconciled and not publisher.is_success_response(publish_result):
                 error_message = publisher.extract_error_message(publish_result)
                 if publisher.is_category_path_error(publish_result):
                     error_message = publisher.build_category_path_error_message(publish_result)
@@ -11288,7 +11631,7 @@ async def _publish_product_to_account(
             except Exception:
                 logger.warning('商品已发布，SKU 缓存未更新，可通过商品同步重新读取')
         item_url = _build_published_item_url(published_item_id)
-        if created_log_id:
+        if created_log_id and not on_sale_reconciled:
             db_manager.update_publish_log(
                 created_log_id,
                 status='success',
@@ -11312,45 +11655,68 @@ async def _publish_product_to_account(
                 f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(format_publish_error(cookie_exc))}"
             )
 
-        current_stage = "同步商品列表"
-        try:
-            sync_result = await asyncio.wait_for(
-                _sync_items_after_publish(
-                    cleaned_account_id,
-                    latest_cookies_str or cookies_str,
-                    published_item_id=published_item_id,
-                ),
-                timeout=POST_PUBLISH_SYNC_TIMEOUT_SECONDS,
-            )
-        except Exception as sync_exc:
-            sync_err_msg = format_publish_error(sync_exc, step="同步商品列表")
-            logger.warning(
-                f"{user_prefix} 商品发布成功但同步商品列表失败: "
-                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_err_msg)}"
-            )
+        if on_sale_reconciled:
+            # 提交阶段网络异常对账时已完成在售列表全量同步并确认该新商品，
+            # 跳过二次同步并保留对账说明，避免重复请求或二次抖动反写 sync_status='failed'。
+            reconciled_sync_message = "发布提交后网络异常，已按在售差集确认发布成功"
             sync_result = {
-                "success": False,
-                "message": f"发布成功，但同步最新商品列表失败: {sync_err_msg}",
+                "success": True,
+                "message": reconciled_sync_message,
                 "published_item_id": published_item_id,
-                "item_synced": False,
-                "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": sync_err_msg},
-                "full_sync": {"used": False, "success": False, "total_count": 0, "total_saved": 0, "error": None},
+                "item_synced": True,
+                "reconciled": True,
             }
+            if created_log_id:
+                db_manager.update_publish_log(
+                    created_log_id,
+                    status='success',
+                    item_url=item_url,
+                    item_id=published_item_id,
+                    sync_status='success',
+                    sync_message=reconciled_sync_message,
+                    error_message=None,
+                    raw_response=publish_result,
+                )
+        else:
+            current_stage = "同步商品列表"
+            try:
+                sync_result = await asyncio.wait_for(
+                    _sync_items_after_publish(
+                        cleaned_account_id,
+                        latest_cookies_str or cookies_str,
+                        published_item_id=published_item_id,
+                    ),
+                    timeout=POST_PUBLISH_SYNC_TIMEOUT_SECONDS,
+                )
+            except Exception as sync_exc:
+                sync_err_msg = format_publish_error(sync_exc, step="同步商品列表")
+                logger.warning(
+                    f"{user_prefix} 商品发布成功但同步商品列表失败: "
+                    f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_err_msg)}"
+                )
+                sync_result = {
+                    "success": False,
+                    "message": f"发布成功，但同步最新商品列表失败: {sync_err_msg}",
+                    "published_item_id": published_item_id,
+                    "item_synced": False,
+                    "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": sync_err_msg},
+                    "full_sync": {"used": False, "success": False, "total_count": 0, "total_saved": 0, "error": None},
+                }
 
-        sync_status, sync_message, sync_total_count, sync_saved_count = _summarize_publish_sync(sync_result)
+            sync_status, sync_message, sync_total_count, sync_saved_count = _summarize_publish_sync(sync_result)
 
-        if created_log_id:
-            db_manager.update_publish_log(
-                created_log_id,
-                status='success',
-                item_url=item_url,
-                item_id=published_item_id,
-                sync_status=sync_status,
-                sync_message=sync_message,
-                sync_total_count=sync_total_count,
-                sync_saved_count=sync_saved_count,
-                raw_response=publish_result,
-            )
+            if created_log_id:
+                db_manager.update_publish_log(
+                    created_log_id,
+                    status='success',
+                    item_url=item_url,
+                    item_id=published_item_id,
+                    sync_status=sync_status,
+                    sync_message=sync_message,
+                    sync_total_count=sync_total_count,
+                    sync_saved_count=sync_saved_count,
+                    raw_response=publish_result,
+                )
 
         sync_success = bool(sync_result.get('success'))
         success_message = "商品发布成功"
@@ -12184,7 +12550,7 @@ def update_item_detail(
     cookie_id: str,
     item_id: str,
     update_data: ItemDetailUpdate,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """更新商品详情"""
     try:
@@ -12211,7 +12577,7 @@ def update_item_detail(
 def delete_item_info(
     cookie_id: str,
     item_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """删除商品信息"""
     try:
@@ -12762,7 +13128,7 @@ async def _execute_item_sync_all(cookie_id: str, cookies_str: str, on_progress=N
 async def get_all_items_from_account(
     request: dict,
     background: bool = False,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """从指定账号获取所有商品信息（支持后台异步执行以避免反代超时）"""
     try:
@@ -12805,7 +13171,7 @@ async def get_all_items_from_account(
 async def get_item_sync_job(
     cookie_id: str,
     job_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """查询指定账号的商品全量同步后台任务进度"""
     cookie_id = _ensure_cookie_access(cookie_id, current_user)
@@ -12819,7 +13185,7 @@ async def get_item_sync_job(
 
 
 @app.post("/items/get-by-page")
-async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """从指定账号按页获取商品信息"""
     try:
         # 验证参数
@@ -15277,7 +15643,7 @@ async def get_chat_sessions(
     limit: int = 100,
     cursor: Optional[int] = None,
     remote: bool = True,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:read')),
 ):
     """获取指定账号的会话列表，优先直连IM，失败时回退本地缓存。"""
     try:

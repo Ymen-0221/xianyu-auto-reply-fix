@@ -315,9 +315,13 @@ class ItemSyncJobsApiTests(unittest.IsolatedAsyncioTestCase):
                 raise HTTPException(status_code=403, detail='无权访问该账号')
             return normalized
 
+        def require_scope(scope):
+            self.assertEqual(scope, 'products:read')
+            return lambda: self.user
+
         namespace = {
             'app': self.app, 'Depends': Depends, 'HTTPException': HTTPException,
-            'Dict': Dict, 'Any': Any, 'get_current_user': lambda: self.user,
+            'Dict': Dict, 'Any': Any, 'require_user_or_external_scope': require_scope,
             '_ensure_cookie_access': ensure_access, 'db_manager': self.db,
             'item_sync_jobs': self.jobs, 'logger': mock.Mock(),
         }
