@@ -1,4 +1,6 @@
 """Private per-order recipient snapshots. Never serialize them with orders or event streams."""
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import secrets
@@ -9,7 +11,29 @@ from loguru import logger
 from utils.order_recipient import LIMITS, MASK, clean
 
 
+# The first successful send closes the window even when platform confirmation
+# is disabled or pending. Never reopen it on a refund or a stale status update.
+_SHIPPED = "('partial_success','partial_pending_finalize','shipped','completed','delivered','success')"
+_PENDING = ('pending_ship', 'pending_payment')
+_sending = set()
+
+
 def initialize(cursor):
+    if 'shipping_closed' not in {r[1] for r in cursor.execute('PRAGMA table_info(orders)')}:
+        cursor.execute('ALTER TABLE orders ADD COLUMN shipping_closed INTEGER NOT NULL DEFAULT 0')
+        cursor.execute(f"""UPDATE orders SET shipping_closed=1 WHERE order_status IN {_SHIPPED}
+            OR pre_refund_status IN {_SHIPPED} OR EXISTS (
+                SELECT 1 FROM delivery_finalization_states f WHERE f.order_id=orders.order_id)""")
+    for name, event, condition in (
+        ('status_insert', 'INSERT ON orders', f'NEW.order_status IN {_SHIPPED}'),
+        ('status_update', 'UPDATE OF order_status ON orders', f'NEW.order_status IN {_SHIPPED}'),
+        ('sent_insert', 'INSERT ON delivery_finalization_states', '1'),
+        ('sent_update', 'UPDATE ON delivery_finalization_states', '1'),
+    ):
+        cursor.execute(f"""CREATE TRIGGER IF NOT EXISTS shipping_{name} AFTER {event}
+            WHEN {condition} BEGIN
+                UPDATE orders SET shipping_closed=1 WHERE order_id=NEW.order_id AND shipping_closed=0;
+            END""")
     cursor.execute("""CREATE TABLE IF NOT EXISTS order_shipping (
         owner INTEGER NOT NULL, account TEXT NOT NULL, order_id TEXT NOT NULL PRIMARY KEY,
         revision TEXT NOT NULL, encrypted TEXT NOT NULL
@@ -100,7 +124,22 @@ def _validate(data):
     return result
 
 
-def capture(db, owner, account, order_id, fields, *, only_if_empty=False):
+def _closed(db, scope):
+    row = db.conn.execute("""SELECT shipping_closed OR EXISTS (
+        SELECT 1 FROM delivery_finalization_states f WHERE f.order_id=o.order_id)
+        FROM orders o WHERE o.cookie_id=? AND o.order_id=?""", scope[1:]).fetchone()
+    return not row or bool(row[0])
+
+
+def _retain_previous(previous, fields):
+    # Don't replace a complete observation with a subset or the same fields masked.
+    return bool(previous) and all(
+        k in previous and (previous[k] == v or (MASK.search(v) and not MASK.search(previous[k])))
+        for k, v in fields.items()
+    )
+
+
+def capture(db, owner, account, order_id, fields, *, only_if_empty=False, status=None):
     """Called after a successful order write. A failed capture must not interrupt delivery."""
     if not owner or not fields:
         return False
@@ -112,17 +151,23 @@ def capture(db, owner, account, order_id, fields, *, only_if_empty=False):
             fields = _validate(fields)
             _, records = _read(db, scope)
             previous = records.get('latest', {}).get('fields', {})
-            if previous and (only_if_empty or previous == fields):
+            if only_if_empty and previous:
                 return False
-            # Keep coherent snapshots. Never combine a new address with somebody else's old phone.
-            if previous and all(
-                k in previous and (previous[k] == v or (MASK.search(v) and not MASK.search(previous[k])))
-                for k, v in fields.items()
-            ):
+            observed = _record(fields)
+            changed = False
+            if not _retain_previous(previous, fields):
+                records.setdefault('first', observed)
+                records['latest'] = observed
+                changed = True
+            # Status must come from this observation. A previous local pending
+            # status alone cannot prove that a newly seen address predates shipment.
+            if (status in _PENDING and scope not in _sending and not _closed(db, scope)):
+                before = records.get('pre_ship', {}).get('fields', {})
+                if not _retain_previous(before, fields):
+                    records['pre_ship'] = observed
+                    changed = True
+            if not changed:
                 return False
-            latest = _record(fields)
-            records.setdefault('first', latest)
-            records['latest'] = latest
             _write(db, scope, records)
             return True
     except HTTPException as exc:
@@ -133,7 +178,61 @@ def capture(db, owner, account, order_id, fields, *, only_if_empty=False):
     return False
 
 
-def _view(revision, records, reveal):
+@asynccontextmanager
+async def sending(live, order_id):
+    """Observe before the first send, then keep concurrent refreshes out until its outcome."""
+    scope = None
+    try:
+        from db_manager import db_manager as db
+        account = live.cookie_id
+        owner = owner_for(db, account, getattr(live, 'user_id', None))
+        oid = str(order_id or '')
+        with db.lock:
+            candidate = _scope(db, owner, oid)
+            eligible = (candidate[1] == account and candidate not in _sending and not _closed(db, candidate))
+        if eligible:
+            # A detail page just read for the same payment can be reused. Remote
+            # failures must not consume the remaining delivery time indefinitely.
+            if getattr(live, 'cookies_str', None) and not recently_checked(live, candidate):
+                try:
+                    await asyncio.wait_for(live.fetch_order_detail_info(
+                        oid, force_refresh=True, shipping_only=True), timeout=12)
+                except Exception:
+                    logger.warning('未能刷新发货前收货信息，保留已有记录')
+            with db.lock:
+                if (candidate == _scope(db, owner, oid) and candidate not in _sending
+                        and not _closed(db, candidate)):
+                    scope = candidate
+                    _sending.add(scope)
+    except Exception:
+        logger.debug('本次未能核实发货前收货信息')
+    try:
+        yield
+        # Only a successful send closes the window. A retry may observe a new address.
+        if scope:
+            try:
+                with db.lock, db.conn:
+                    db.conn.execute("""UPDATE orders SET shipping_closed=1
+                        WHERE cookie_id=? AND order_id=? AND EXISTS (
+                        SELECT 1 FROM cookies WHERE id=orders.cookie_id AND user_id=?)""",
+                        (account, oid, owner))
+            except Exception:
+                logger.warning('记录发货边界失败，将由订单状态或发货进度补记')
+    finally:
+        if scope:
+            _sending.discard(scope)
+
+
+def remember_check(live, owner, order_id):
+    live._last_recipient_check = ((owner, live.cookie_id, str(order_id)), asyncio.get_running_loop().time())
+
+
+def recently_checked(live, scope):
+    last, when = getattr(live, '_last_recipient_check', (None, 0))
+    return last == scope and 0 <= asyncio.get_running_loop().time() - when < 10
+
+
+def _view(revision, records, reveal, closed):
     out = {}
     for source, record in records.items():
         if source == 'first' and record == records['latest']:
@@ -144,12 +243,14 @@ def _view(revision, records, reveal):
                       for k, v in fields.items()}
         out[source] = {'at': record['at'], 'fields': fields,
                        'masked': any(MASK.search(v) for v in record['fields'].values())}
-    return {'revision': revision, 'records': out, 'revealed': reveal}
+    return {'revision': revision, 'records': out, 'revealed': reveal, 'closed': closed,
+            'pre_ship_is_latest': 'pre_ship' in records and records['pre_ship'] == records.get('latest')}
 
 
 def view(db, owner, order_id, reveal=False):
     with db.lock:
-        return _view(*_read(db, _scope(db, owner, order_id)), reveal)
+        scope = _scope(db, owner, order_id)
+        return _view(*_read(db, scope), reveal, _closed(db, scope))
 
 
 def change(db, owner, order_id, payload):
@@ -170,4 +271,4 @@ def change(db, owner, order_id, payload):
             records.clear()
         else:
             raise HTTPException(400, '未知操作')
-        return _view(_write(db, scope, records), records, False)
+        return _view(_write(db, scope, records), records, False, _closed(db, scope))

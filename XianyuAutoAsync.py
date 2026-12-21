@@ -43,7 +43,7 @@ from utils.notification_dispatcher import (
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
 from utils.ai_item_context import build_ai_item_info
-from utils import ai_memory, ai_product, sku_delivery
+from utils import ai_memory, ai_product, sku_delivery, order_shipping
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
 
@@ -4850,9 +4850,8 @@ class XianyuLive:
 
         recipient = candidate.pop('_recipient', None)
         if saved and recipient:
-            from utils import order_shipping
             order_shipping.capture(db_manager, getattr(self, 'user_id', None), self.cookie_id, order_id,
-                                   recipient, only_if_empty=True)
+                                   recipient, only_if_empty=True, status=incoming_status)
         return saved
 
     @asynccontextmanager
@@ -5043,7 +5042,8 @@ class XianyuLive:
                 )
 
             try:
-                await self.send_delivery_steps_once(buyer_id, item_id, delivery_steps)
+                async with order_shipping.sending(self, order_id):
+                    await self.send_delivery_steps_once(buyer_id, item_id, delivery_steps)
 
                 if not self._mark_data_reservation_sent_if_needed(delivery_meta):
                     self._release_data_reservation_if_needed(delivery_meta, error='补偿发货发送成功后标记预占已发送失败')
@@ -5234,9 +5234,8 @@ class XianyuLive:
                         recovered_count += 1
 
                 if existing_order and candidate.get('_recipient'):
-                    from utils import order_shipping
                     order_shipping.capture(db_manager, getattr(self, 'user_id', None), self.cookie_id, order_id,
-                                           candidate.pop('_recipient'), only_if_empty=True)
+                                           candidate.pop('_recipient'), only_if_empty=True, status=incoming_status)
                 if should_refresh_detail:
                     await self.fetch_order_detail_info(
                         order_id=order_id,
@@ -5939,14 +5938,15 @@ class XianyuLive:
                     user_url = f'https://www.goofish.com/personal?userId={user_id}'
                     
                     try:
-                        await self._send_delivery_steps(
-                            websocket,
-                            chat_id,
-                            user_id,
-                            delivery_steps,
-                            user_url=user_url,
-                            log_prefix=f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] 自动发货'
-                        )
+                        async with order_shipping.sending(self, order_id):
+                            await self._send_delivery_steps(
+                                websocket,
+                                chat_id,
+                                user_id,
+                                delivery_steps,
+                                user_url=user_url,
+                                log_prefix=f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] 自动发货'
+                            )
 
                         if not self._mark_data_reservation_sent_if_needed(delivery_result if isinstance(delivery_result, dict) else delivery_rule_meta):
                             self._release_data_reservation_if_needed(
@@ -6701,14 +6701,15 @@ class XianyuLive:
                             group_log_prefix = f'[{msg_time}] 多数量自动发货 {single_unit_index}/{quantity_to_send}'
 
                         try:
-                            await self._send_delivery_steps(
-                                websocket,
-                                chat_id,
-                                send_user_id,
-                                send_group.get('delivery_steps') or [],
-                                user_url=user_url,
-                                log_prefix=group_log_prefix
-                            )
+                            async with order_shipping.sending(self, order_id):
+                                await self._send_delivery_steps(
+                                    websocket,
+                                    chat_id,
+                                    send_user_id,
+                                    send_group.get('delivery_steps') or [],
+                                    user_url=user_url,
+                                    log_prefix=group_log_prefix
+                                )
                         except Exception as e:
                             group_error = self._safe_str(e)
                             for prepared_unit in group_units:
@@ -12146,7 +12147,7 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】免拼发货模块调用失败: {self._safe_str(e)}")
             return {"error": f"免拼发货模块调用失败: {self._safe_str(e)}", "order_id": order_id}
 
-    async def fetch_order_detail_info(self, order_id: str, item_id: str = None, buyer_id: str = None, debug_headless: bool = None, sid: str = None, force_refresh: bool = False, buyer_nick: str = None, buyer_id_source: str = None):
+    async def fetch_order_detail_info(self, order_id: str, item_id: str = None, buyer_id: str = None, debug_headless: bool = None, sid: str = None, force_refresh: bool = False, buyer_nick: str = None, buyer_id_source: str = None, shipping_only: bool = False):
         """获取订单详情信息（使用独立的锁机制，不受延迟锁影响）
 
         Args:
@@ -12156,6 +12157,7 @@ class XianyuLive:
             debug_headless: 是否使用有头模式调试
             sid: 会话ID（如 56226853668@goofish），用于简化消息匹配订单
             force_refresh: 是否强制刷新（跳过缓存直接从闲鱼获取）
+            shipping_only: 发货前仅更新收货记录，不修改规格、金额、订单状态或重试任务
             buyer_nick: 买家昵称（从下单消息中提取）
         """
         # 使用独立的订单详情锁，不与自动发货锁冲突
@@ -12195,7 +12197,6 @@ class XianyuLive:
                     logger.info(f"【{self.cookie_id}】🖥️ 启用有头模式进行调试")
 
                 # 异步获取订单详情（使用当前账号的cookie）
-                from utils import order_shipping
                 shipping_owner = order_shipping.owner_for(db_manager, self.cookie_id, getattr(self, 'user_id', None))
                 result = await fetch_order_detail_simple(
                     order_id,
@@ -12207,8 +12208,16 @@ class XianyuLive:
 
                 if result:
                     recipient = result.pop('_recipient', None)
-                    if str(result.get('order_id') or order_id) != str(order_id) or result.get('from_cache'):
+                    matched_detail = (str(result.get('order_id') or '') == str(order_id)
+                                      and not result.get('from_cache'))
+                    if not matched_detail:
                         recipient = None
+                    shipping_status = db_manager._normalize_order_status(result.get('order_status')) if recipient else None
+                    if shipping_only:
+                        if recipient:
+                            order_shipping.capture(db_manager, shipping_owner, self.cookie_id, str(order_id),
+                                                   recipient, status=shipping_status)
+                        return None
                     retry_task = self.order_detail_retry_tasks.get(order_id)
                     current_task = asyncio.current_task()
                     if retry_task and retry_task is not current_task and not retry_task.done():
@@ -12459,7 +12468,10 @@ class XianyuLive:
                             )
                             
                             if success and recipient:
-                                order_shipping.capture(db_manager, shipping_owner, self.cookie_id, str(order_id), recipient)
+                                order_shipping.capture(db_manager, shipping_owner, self.cookie_id, str(order_id),
+                                                       recipient, status=shipping_status)
+                            if success and matched_detail and raw_order_status == 'pending_ship':
+                                order_shipping.remember_check(self, shipping_owner, order_id)
                             # 使用订单状态处理器设置状态
                             logger.info(f"【{self.cookie_id}】检查订单状态处理器调用条件: success={success}, handler_exists={self.order_status_handler is not None}")
                             if success and self.order_status_handler:
@@ -18304,13 +18316,14 @@ class XianyuLive:
                                                 delivery_content,
                                                 rule.get('card_description', '')
                                             )
-                                            await self._send_delivery_steps(
-                                                self.ws,
-                                                chat_id,
-                                                send_user_id,
-                                                delivery_steps,
-                                                log_prefix=f"亦凡账号确认发货 order_id={order_id_saved or 'unknown'}"
-                                            )
+                                            async with order_shipping.sending(self, order_id_saved):
+                                                await self._send_delivery_steps(
+                                                    self.ws,
+                                                    chat_id,
+                                                    send_user_id,
+                                                    delivery_steps,
+                                                    log_prefix=f"亦凡账号确认发货 order_id={order_id_saved or 'unknown'}"
+                                                )
 
                                             finalize_result = await self._finalize_delivery_after_send(
                                                 delivery_meta={

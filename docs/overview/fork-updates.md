@@ -38,13 +38,16 @@
 | AI 按 SKU 报价与试算 | utils/ai_pricing.py、utils/ai_product.py、utils/ai_item_context.py、utils/sku_delivery.py、XianyuAutoAsync.py、ai_reply_engine.py、db_manager.py、reply_server.py、static/index.html、static/js/ai-product.js、tests/test_ai_item_context.py、tests/test_ai_memory.py、tests/test_ai_product.py | 验证展示价隔离、元分转换、组合与简称、反问纠错、同会话追问、缺价、错误历史、过期拦截、权限、备份和浏览器试算。核对现有 SKU 发货规则不受影响。 |
 | 上游新接口与后台发布对账的权限适配 | utils/access_control.py、reply_server.py、publish_reconcile_task.py、static/index.html、tests/test_user_permissions.py、tests/test_publish_reconcile.py、tests/test_verification_screenshot_freshness.py | 外部授权同时检查有效功能权限与 Token 范围。检查账号摘要与后台选择器、图片与文本客服权限、卡券联动建规则、撤权及账号移交后的对账、超时确认后的 SKU 独立报价。验证截图测试在独立库建用户，保留实际授权流程。 |
 | 新版外部授权的测试适配 | tests/test_delivery_rule_item_binding.py、tests/test_item_sync_jobs.py、tests/test_external_delivery_control.py | 用临时会话验证发货规则增改，模拟商品任务时断言 products:read。后台专属接口和匿名请求返回 401，共用接口对缺少对应读取范围的订单授权返回 403。 |
-| 订单收货信息 | utils/order_recipient.py、utils/order_shipping.py、utils/order_detail_fetcher.py、utils/order_history_sync.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{order-shipping,app}.js、tests/test_order_shipping.py | 模拟卖家详情、历史列表、实时订单和刷新。核对错单与冲突、规格隔离、密文、权限、快照、补录、备份恢复。用 Chromium 在桌面和窄屏验证掩码、查看、编辑、刷新和清除。 |
+| 订单收货信息 | utils/order_recipient.py、utils/order_shipping.py、utils/order_detail_fetcher.py、utils/order_history_sync.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{order-shipping,app}.js、tests/test_order_shipping.py、tests/test_api_card_manual_delivery.py | 核对发货前改址、失败重试、并发刷新、首件锁定、补确认、旧库升级与发货后状态回退。模拟卖家详情、历史列表、实时订单和刷新。核对错单与冲突、规格隔离、密文、权限、快照、补录、备份恢复。用 Chromium 在桌面和窄屏验证掩码、查看、编辑、刷新和清除。 |
 
 ### 订单收货信息升级与回滚
 
 - 入口为「订单管理 → 订单详情 → 收货信息」。卖家订单详情或近期订单巡检返回可识别的收货信息时，按用户、账号和订单保存。仅有账号归属且具备订单权限的后台用户可读写。默认隐藏姓名和地址，联系电话至多显示末四位。外部授权、订单列表、事件、AI 和常规 JSON 备份均不传递该记录。
-- 只接受可核对订单号的卖家详情和明确的收货字段。未增加平台请求，保留订单缓存和发货流程。旧订单或缓存命中时可在运行中的账号点「刷新订单」，或在「历史同步」勾选「同步订单详情」。关闭勾选后历史任务只写基础字段。普通刷新不会调用补偿发货接口。
+- 只接受可核对订单号的卖家详情和明确的收货字段。常规同步保留订单缓存。首次发送前的补取规则见下文。旧订单或缓存命中时可在运行中的账号点「刷新订单」，或在「历史同步」勾选「同步订单详情」。关闭勾选后历史任务只写基础字段。普通刷新不会调用补偿发货接口。
 - 保留首次及最新有效的平台记录，内容未变化时不重复写入。时间为本系统获取时间，首次获取可能晚于下单。原有完整字段不会被同一内容的掩码版本简单覆盖。平台可能已改址、仅返回掩码或未提供地址，不推断缺失内容。手动补录独立保存，不回写平台。可以单独删除补录或清除本订单记录，后续同步可能重新获取。删除订单、解绑或移交账号会清理对应记录。
+- 「发货前收货信息」独立保留平台明确返回待发货或待付款时的最后一份可识别信息。只读缓存、未知状态、手动补录和发货后补取都不作为发货前证明。首次发货成功后锁定，界面显示获取时间。平台仅返回掩码时无法复原。没有可核实的旧记录不推断原址。主动清除全部记录后，已锁定的发货前信息无法通过同步恢复。
+- 自动、批量、手动、外部授权、补偿及亦凡确认发货在首批消息发出前检查。复用同一账号、用户和订单在 10 秒内新读取的待发货详情，否则尝试强刷一次，只更新收货记录，不改订单规格、金额和确认状态。设 12 秒等待超时，失败保留上次有效记录并继续原流程。发送过程中阻止并发改写，发送失败可重试。发出首份、部分发货或待补确认后不再改写。若在其他客户端发货，只能保留本站在发货前已实际获取的内容。
+- 升级新增 orders.shipping_closed 标志和四个订单状态、发货进度触发器。已有发货、完成及发货进度的订单只标记为已锁定，不从旧数据伪造快照。回滚至 93b06e7 可保留新增标志、触发器和密文中的 pre_ship 记录。该旧版不显示发货前记录，清除全部收货信息会连同它一起删除。
 - 无新增依赖。启动时创建 order_shipping 表、账号索引和清理触发器。使用原有 Fernet 密钥加密保存收货内容和归属，解密失败不得覆盖。个人或全站 JSON 导入仅保留原库相同归属的记录。发布前备份数据库、原密钥、配置、附件及浏览器状态。回滚时先另存最新状态，切回原版本，保留新表、触发器和原密钥。旧版本不显示收货信息，不覆盖新增订单或替换整个数据库。
 
 ### 2026-12-21 同步上游主分支

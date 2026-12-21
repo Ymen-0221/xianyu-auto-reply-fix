@@ -14419,7 +14419,7 @@ def _save_history_order_detail_result(cookie_id: str, candidate: Dict[str, Any],
         platform_completed_at=_normalize_history_optional_text(result.get('platform_completed_at')) or _normalize_history_optional_text(candidate.get('platform_completed_at')),
     )
     if saved and not result.get('from_cache'):
-        order_shipping.capture(db_manager, owner, cookie_id, order_id, recipient)
+        order_shipping.capture(db_manager, owner, cookie_id, order_id, recipient, status=normalized_status)
     return saved
 
 
@@ -14591,7 +14591,8 @@ async def _run_order_history_sync_job(job_id: str) -> None:
                     if detail_saved:
                         if fetch_details:
                             order_shipping.capture(db_manager, current_user_id, cookie_id, order_id,
-                                                   candidate.get('_recipient'), only_if_empty=True)
+                                                   candidate.get('_recipient'), only_if_empty=True,
+                                                   status=normalize_order_status_value(candidate.get('order_status')))
                         job['orders_saved'] += 1
                     else:
                         job['orders_skipped'] += 1
@@ -16858,20 +16859,21 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                     is_batched_text_group = send_group.get('mode') == 'batched_text'
 
                     try:
-                        if ws:
-                            await xianyu_instance._send_delivery_steps(
-                                ws,
-                                manual_chat_id,
-                                buyer_id,
-                                send_group.get('delivery_steps') or [],
-                                log_prefix=(
-                                    f"手动发货 order_id={order_id} batch={group_index}/{total_send_groups}"
-                                    if is_batched_text_group else
-                                    f"手动发货 order_id={order_id} unit={first_unit_index}"
+                        async with order_shipping.sending(xianyu_instance, order_id):
+                            if ws:
+                                await xianyu_instance._send_delivery_steps(
+                                    ws,
+                                    manual_chat_id,
+                                    buyer_id,
+                                    send_group.get('delivery_steps') or [],
+                                    log_prefix=(
+                                        f"手动发货 order_id={order_id} batch={group_index}/{total_send_groups}"
+                                        if is_batched_text_group else
+                                        f"手动发货 order_id={order_id} unit={first_unit_index}"
+                                    )
                                 )
-                            )
-                        else:
-                            await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, send_group.get('delivery_steps') or [])
+                            else:
+                                await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, send_group.get('delivery_steps') or [])
                     except Exception as send_error:
                         send_error_text = str(send_error)
                         for prepared_unit in group_units:
@@ -17908,16 +17910,17 @@ async def external_deliver_order(
                         ext_chat_id = sid.replace('@goofish', '')
 
                 try:
-                    if ws:
-                        await xianyu_instance._send_delivery_steps(
-                            ws,
-                            ext_chat_id,
-                            buyer_id,
-                            delivery_steps,
-                            log_prefix=f"外部授权发货 order_id={order_id} req={delivery_request_id}",
-                        )
-                    else:
-                        await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, delivery_steps)
+                    async with order_shipping.sending(xianyu_instance, order_id):
+                        if ws:
+                            await xianyu_instance._send_delivery_steps(
+                                ws,
+                                ext_chat_id,
+                                buyer_id,
+                                delivery_steps,
+                                log_prefix=f"外部授权发货 order_id={order_id} req={delivery_request_id}",
+                            )
+                        else:
+                            await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, delivery_steps)
                 except Exception as send_err:
                     send_err_text = redact_secret(str(send_err), delivery_token)
                     xianyu_instance._release_data_reservation_if_needed(

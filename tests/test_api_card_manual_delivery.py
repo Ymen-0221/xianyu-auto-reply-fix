@@ -464,8 +464,17 @@ class ApiCardManualDeliveryTests(unittest.TestCase):
 
         confirm_loops = []
         fetch_loops = []
+        recipient_loops = []
+        from utils import order_shipping
+        recipient = {'address': '模拟市发货前地址', 'phone': '10000000987'}
 
         async def fake_fetch_order_detail(oid, *args, **kwargs):
+            if kwargs.get('shipping_only'):
+                self.assertFalse(recording_ws.sent_texts)
+                self.assertTrue(kwargs.get('force_refresh'))
+                order_shipping.capture(self.db, self.owner_id, self.cookie_id, oid, recipient, status='pending_ship')
+                recipient_loops.append(asyncio.get_running_loop())
+                return None
             fetch_loops.append(asyncio.get_running_loop())
             return {'order_id': oid, 'spec_parse_mode': 'no_spec', 'quantity': '1'}
 
@@ -508,6 +517,12 @@ class ApiCardManualDeliveryTests(unittest.TestCase):
         self.assertEqual(recording_ws.sent_texts, ['fixture-card-1'])
         self.assertEqual(recording_ws.send_loops, [self.manager_loop_runner.loop])
         self.assertEqual(fetch_loops, [self.manager_loop_runner.loop])
+        self.assertEqual(recipient_loops, [self.manager_loop_runner.loop])
+        data = order_shipping.view(self.db, self.owner_id, order_id, True)
+        self.assertTrue(data['closed'])
+        self.assertEqual(data['records']['pre_ship']['fields'], recipient)
+        for value in recipient.values():
+            self.assertNotIn(value, str([body1, body2, api_req['body_json'], recording_ws.sent_texts]))
         self.assertEqual(confirm_loops, [self.manager_loop_runner.loop])
 
         # 验证订单状态已更新为已发货

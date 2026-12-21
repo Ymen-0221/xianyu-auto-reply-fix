@@ -256,6 +256,125 @@ class ShippingTests(unittest.TestCase):
         self.assertNotIn('_recipient', result)
         self.assertEqual(self.view()['latest']['fields'], FIELDS)
 
+    def test_pre_shipment_boundary_and_late_status_regression(self):
+        original = dict(FIELDS, address='第一处模拟地址')
+        self.assertTrue(shipping.capture(self.db, self.uid, 'shop', OID, original, status='pending_ship'))
+        self.assertTrue(shipping.capture(self.db, self.uid, 'shop', OID, FIELDS, status='pending_ship'))
+        self.assertTrue(self.db.insert_or_update_order(OID, cookie_id='shop', order_status='shipped'))
+        self.assertTrue(self.capture(dict(FIELDS, address='发货后的模拟地址')))
+        self.assertEqual(self.view()['first']['fields'], original)
+        self.assertEqual(self.view()['pre_ship']['fields'], FIELDS)
+        self.assertTrue(self.db.insert_or_update_order(OID, cookie_id='shop', order_status='pending_ship'))
+        shipping.capture(self.db, self.uid, 'shop', OID, original, status='pending_ship')
+        self.assertEqual(self.view()['pre_ship']['fields'], FIELDS)
+        masked = self.client.get(self.url, headers=self.headers)
+        self.assertTrue(masked.json()['closed'])
+        self.assertNotIn(FIELDS['phone'], masked.text)
+        self.assertNotIn(FIELDS['address'], masked.text)
+        self.assertNotIn(FIELDS['address'], self.db.conn.execute('SELECT encrypted FROM order_shipping').fetchone()[0])
+        payload = dict(action='save', revision=masked.json()['revision'], fields={'address':'手动修改地址'})
+        self.assertEqual(self.client.put(self.url, headers=self.headers, json=payload).status_code, 200)
+        self.assertEqual(self.view()['pre_ship']['fields'], FIELDS)
+        self.assertTrue(self.db.import_backup(self.db.export_backup(self.uid), self.uid))
+        self.assertEqual(self.view()['pre_ship']['fields'], FIELDS)
+
+    def test_shipped_or_uncertain_observation_is_not_pre_shipment(self):
+        self.assertTrue(self.capture())
+        self.assertNotIn('pre_ship', self.view())
+        self.assertTrue(self.db.insert_or_update_order(OID, cookie_id='shop', order_status='completed'))
+        shipping.capture(self.db, self.uid, 'shop', OID, dict(FIELDS, address='后续模拟地址'), status='pending_ship')
+        self.assertNotIn('pre_ship', self.view())
+        self.assertTrue(self.client.get(self.url, headers=self.headers).json()['closed'])
+
+    def test_upgrade_preexisting_orders_and_no_fake_backfill(self):
+        import sqlite3
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        cur = db.cursor()
+        cur.execute("CREATE TABLE orders(order_id TEXT, cookie_id TEXT, order_status TEXT, pre_refund_status TEXT)")
+        cur.execute("CREATE TABLE delivery_finalization_states(order_id TEXT)")
+        cur.execute("CREATE TABLE users(id INTEGER)")
+        cur.execute("CREATE TABLE cookies(id TEXT, user_id INTEGER)")
+        cur.executemany("INSERT INTO orders VALUES(?, 'shop', ?, ?)", [
+            ('1','pending_ship',None), ('2','shipped',None), ('3','refunding','shipped'),
+            ('4','pending_ship',None), ('5','partial_success',None)])
+        cur.execute("INSERT INTO delivery_finalization_states VALUES('4')")
+        shipping.initialize(cur)
+        shipping.initialize(cur)
+        self.assertEqual(cur.execute("SELECT shipping_closed FROM orders ORDER BY order_id").fetchall(),
+                         [(0,), (1,), (1,), (1,), (1,)])
+        self.assertFalse(cur.execute('SELECT 1 FROM order_shipping').fetchone())
+
+    def test_first_unit_or_pending_confirmation_closes_window(self):
+        for index, state in enumerate(['sent', 'finalized'], start=1):
+            oid = OID + str(index)
+            self.db.insert_or_update_order(oid, cookie_id='shop', order_status='pending_ship')
+            shipping.capture(self.db, self.uid, 'shop', oid, FIELDS, status='pending_ship')
+            self.assertTrue(self.db.upsert_delivery_finalization_state(oid, cookie_id='shop', status=state))
+            shipping.capture(self.db, self.uid, 'shop', oid, dict(FIELDS, name='其他人'), status='pending_ship')
+            data = shipping.view(self.db, self.uid, oid, True)
+            self.assertTrue(data['closed'])
+            self.assertEqual(data['records']['pre_ship']['fields'], FIELDS)
+
+    def test_pre_send_refresh_failed_retry_and_concurrent_capture(self):
+        import XianyuAutoAsync as x
+        from collections import defaultdict
+        live = x.XianyuLive.__new__(x.XianyuLive)
+        live.cookie_id, live.user_id, live.myid = 'shop', self.uid, 'seller'
+        live.cookies_str, live.order_status_handler = 'synthetic', None
+        live.order_detail_retry_tasks = {}
+        live._order_detail_locks = defaultdict(asyncio.Lock)
+        live._order_detail_lock_times = {}
+        self.enterContext(mock.patch.object(x, 'db_manager', self.db))
+        changed = dict(FIELDS, address='重试时的新地址')
+        fetch = self.enterContext(mock.patch('utils.order_detail_fetcher.fetch_order_detail_simple',
+            new=mock.AsyncMock(side_effect=[dict(order_id=OID, order_status='pending_ship',
+                amount='999', quantity='20', _recipient=f) for f in (FIELDS, changed)])))
+        async def run():
+            with self.assertRaisesRegex(RuntimeError, '发送失败'):
+                async with shipping.sending(live, OID):
+                    data = shipping.view(self.db, self.uid, OID, True)
+                    self.assertEqual(data['records']['pre_ship']['fields'], FIELDS)
+                    raise RuntimeError('发送失败')
+            self.assertFalse(shipping.view(self.db, self.uid, OID)['closed'])
+            async with shipping.sending(live, OID):
+                shipping.capture(self.db, self.uid, 'shop', OID, dict(FIELDS, address='并发获取'), status='pending_ship')
+                self.assertEqual(shipping.view(self.db, self.uid, OID, True)['records']['pre_ship']['fields'], changed)
+            async with shipping.sending(live, OID):
+                pass
+        asyncio.run(run())
+        self.assertEqual(fetch.await_count, 2)
+        self.assertTrue(fetch.await_args.kwargs['force_refresh'])
+        self.assertEqual(self.db.get_order_by_id(OID)['amount'], '22')
+        self.assertTrue(self.client.get(self.url, headers=self.headers).json()['closed'])
+        self.assertEqual(self.view()['pre_ship']['fields'], changed)
+
+    def test_failed_refresh_keeps_last_valid_pending_record_and_continues(self):
+        shipping.capture(self.db, self.uid, 'shop', OID, FIELDS, status='pending_ship')
+        live = SimpleNamespace(cookie_id='shop', user_id=self.uid, cookies_str='synthetic',
+                               fetch_order_detail_info=mock.AsyncMock(side_effect=asyncio.TimeoutError()))
+        async def run():
+            async with shipping.sending(live, OID):
+                return True
+        self.assertTrue(asyncio.run(run()))
+        self.assertEqual(self.view()['pre_ship']['fields'], FIELDS)
+        self.assertTrue(shipping.view(self.db, self.uid, OID)['closed'])
+
+    def test_no_pre_send_fetch_for_wrong_owner_and_recent_detail(self):
+        live = SimpleNamespace(cookie_id='shop', user_id=self.admin, cookies_str='synthetic',
+                               fetch_order_detail_info=mock.AsyncMock())
+        async def run():
+            async with shipping.sending(live, OID):
+                pass
+            self.assertFalse(shipping.view(self.db, self.uid, OID)['closed'])
+            live.user_id = self.uid
+            shipping.remember_check(live, self.uid, OID)
+            async with shipping.sending(live, OID):
+                pass
+        asyncio.run(run())
+        live.fetch_order_detail_info.assert_not_awaited()
+        self.assertTrue(shipping.view(self.db, self.uid, OID)['closed'])
+
     def test_live_order_and_manual_refresh(self):
         import cookie_manager
         import XianyuAutoAsync as x
@@ -281,6 +400,7 @@ class ShippingTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertNotIn('_recipient', result)
         self.assertEqual(self.view()['latest']['fields'], FIELDS)
+        self.assertEqual(self.view()['pre_ship']['fields'], FIELDS)
         resp = self.client.post(self.url.replace('/shipping', '/refresh'), headers=self.headers)
         self.assertTrue(resp.json()['success'])
         self.assertNotIn(latest['address'], resp.text)
@@ -293,7 +413,8 @@ class ShippingTests(unittest.TestCase):
         from playwright.sync_api import sync_playwright
         from urllib.parse import urlsplit
         from utils.static_assets import inject_admin_asset_versions
-        self.assertTrue(self.capture())
+        self.assertTrue(shipping.capture(self.db, self.uid, 'shop', OID, FIELDS, status='pending_ship'))
+        self.db.insert_or_update_order(OID, cookie_id='shop', order_status='shipped')
         errors, refreshes = [], []
         def route(r):
             req = r.request
@@ -338,12 +459,14 @@ class ShippingTests(unittest.TestCase):
             panel = page.locator('[data-order-shipping]')
             def click(title):
                 panel.get_by_role('button', name=title, exact=True).click()
-            panel.get_by_text('****0001').wait_for()
+            panel.get_by_text('发货前收货信息', exact=True).wait_for()
+            panel.get_by_text('已锁定', exact=True).wait_for()
+            panel.get_by_text('****0001').first.wait_for()
             self.assertNotIn(FIELDS['phone'], panel.inner_text())
             click('查看收货信息')
-            panel.get_by_text(FIELDS['phone']).wait_for()
+            panel.get_by_text(FIELDS['phone']).first.wait_for()
             click('隐藏')
-            panel.get_by_text('****0001').wait_for()
+            panel.get_by_text('****0001').first.wait_for()
             click('手动补录')
             panel.locator('input[type=tel]').fill('10000000009')
             panel.locator('textarea').fill('手动补录模拟街道' * 15)
@@ -368,7 +491,7 @@ class ShippingTests(unittest.TestCase):
             click('删除补录')
             panel.get_by_role('button', name='手动补录').wait_for()
             click('清除记录')
-            panel.get_by_text('暂无平台收货信息', exact=False).wait_for()
+            panel.get_by_text('没有留存发货前', exact=False).wait_for()
             self.assertFalse(self.view())
             self.assertFalse(errors)
             b.close()
