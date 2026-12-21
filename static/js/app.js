@@ -15727,6 +15727,8 @@ async function checkManualCookieImportStatus() {
 
 // 切换账号密码登录表单显示/隐藏
 function togglePasswordLogin() {
+    if (!passwordLoginPollingState.completed) return;
+    showPasswordLoginStatus();
     const passwordForm = document.getElementById('passwordLoginForm');
     const manualForm = document.getElementById('manualInputForm');
     const refreshForm = document.getElementById('refreshCookieForm');
@@ -15744,6 +15746,7 @@ function togglePasswordLogin() {
         // 清空表单
         document.getElementById('passwordLoginFormElement').reset();
     } else {
+        document.getElementById('passwordLoginFormElement').reset();
         passwordForm.style.display = 'none';
     }
 }
@@ -15894,7 +15897,10 @@ async function handleRefreshCookie(event) {
 function updateRefreshCookieStatus(message) {
     const statusDiv = document.getElementById('refreshCookieAccountStatus');
     if (statusDiv) {
-        statusDiv.innerHTML = `<span class="text-info"><i class="bi bi-hourglass-split me-1"></i>${message}</span>`;
+        const hint = document.createElement('span');
+        hint.className = 'text-info';
+        hint.textContent = message;
+        statusDiv.replaceChildren(hint);
     }
 }
 
@@ -15968,7 +15974,7 @@ function startRefreshCookiePolling(sessionId, cookieId) {
             switch (data.status) {
                 case 'processing':
                     // 处理中，更新状态显示
-                    updateRefreshCookieStatus('正在登录中，请稍候...');
+                    updateRefreshCookieStatus(data.message || '正在登录中，请稍候...');
                     break;
                 case 'verification_required':
                     // 需要身份验证，显示验证截图或链接
@@ -16025,181 +16031,211 @@ function startRefreshCookiePolling(sessionId, cookieId) {
 
 // ========================= 账号密码登录相关函数 =========================
 
-let passwordLoginCheckInterval = null;
-let passwordLoginSessionId = null;
-let passwordLoginPollingState = {
-    sessionId: null,
-    inFlight: false,
-    completed: false
-};
+// 每次提交使用独立状态。取消、超时或重试后，迟到的响应不能改写新表单。
+let passwordLoginPollingState = {completed: true};
 let passwordLoginQRModalEventsBound = false;
 let passwordLoginQRModalState = {
     systemClosing: false,
     cancelInFlight: false
 };
 
-// 处理账号密码登录表单提交
+function showPasswordLoginStatus(message = '', level = 'info', expired = false) {
+    const panel = document.getElementById('passwordLoginStatus');
+    panel.hidden = !message;
+    panel.className = 'alert alert-' + level + ' mt-3 mb-0';
+    const text = document.getElementById('passwordLoginMessage');
+    if (text.textContent !== message) text.textContent = message;
+    document.getElementById('passwordLoginSwitch').hidden = true;
+    document.getElementById('passwordLoginReauth').hidden = !expired;
+}
+
+function setPasswordLoginBusy(busy) {
+    const form = document.getElementById('passwordLoginFormElement');
+    const submit = form.querySelector('[type="submit"]');
+    form.querySelectorAll('input').forEach(input => { input.disabled = busy; });
+    submit.disabled = busy;
+    submit.innerHTML = busy
+        ? '<span class="spinner-border spinner-border-sm me-2"></span>登录中…'
+        : '<i class="bi bi-box-arrow-in-right me-1"></i>开始登录';
+    document.getElementById('passwordLoginCancel').disabled = false;
+    const methods = form.closest('.card-body').querySelector('#accountAddMethods');
+    methods.inert = busy;
+    methods.classList.toggle('opacity-50', busy);
+}
+
+function finishPasswordLogin(state, message, level = 'danger', expired = false) {
+    if (state !== passwordLoginPollingState || state.completed) return;
+    state.completed = true;
+    clearInterval(state.timer);
+    clearTimeout(state.limit);
+    if (state.verifying) closePasswordLoginQRModal();
+    passwordLoginPollingState = {completed: true};
+    setPasswordLoginBusy(false);
+    document.getElementById('passwordLoginElapsed').textContent = '';
+    document.getElementById('passwordLoginPassword').value = '';
+    showPasswordLoginStatus(message, level, expired);
+    if (level === 'success') {
+        document.getElementById('passwordLoginFormElement').reset();
+        showToast(message, 'success');
+        loadCookies();
+    }
+}
+
+// 仅状态查询允许自动重试。提交和取消请求都只发送一次。
+async function passwordLoginRequest(state, path, options = {}) {
+    if (!state.token || state.token !== getAuthToken()) return {status: 'expired'};
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+        const response = await fetch(apiBase + '/password-login' + path, {
+            ...options, cache: 'no-store', signal: controller.signal,
+            headers: {'Authorization': 'Bearer ' + state.token, 'Content-Type': 'application/json'}
+        });
+        if (response.status === 401) return {status: 'expired'};
+        if (response.status === 403) return {status: 'forbidden'};
+        if (response.status === 404) return {status: 'not_found'};
+        if (!response.ok) throw new Error('request failed');
+        return await response.json();
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+function passwordLoginResult(state, data) {
+    switch (data?.status) {
+        case 'expired':
+            return finishPasswordLogin(state, '管理后台登录已过期或账号已切换。请重新登录后台，先查看账号列表再重试。', 'warning', true);
+        case 'forbidden':
+            return finishPasswordLogin(state, '当前后台账号无权执行此操作，请检查账号管理权限。');
+        case 'not_found':
+            return finishPasswordLogin(state, '登录任务已过期或服务已重启，请查看账号列表后重试。', 'warning');
+        case 'failed':
+            return finishPasswordLogin(state, data.message || '闲鱼登录未完成，请稍后重试或改用扫码登录。');
+        case 'cancelled':
+            if (state.switchToScan && state === passwordLoginPollingState && !state.completed) {
+                finishPasswordLogin(state, '已取消账密登录。', 'info');
+                togglePasswordLogin();
+                showQRCodeLogin();
+                return;
+            }
+            return finishPasswordLogin(state, state.timedOut ? '等待登录超时，任务已取消。建议改用扫码登录。'
+                : '已取消本次登录。可选择上方的「扫码登录」。', 'info');
+        case 'success':
+            return finishPasswordLogin(state, '闲鱼账号登录成功。', 'success');
+        default:
+            return finishPasswordLogin(state, '无法确认登录结果，请先查看账号列表，避免重复提交。', 'warning');
+    }
+}
+
+async function cancelPasswordLogin(timedOut = false, switchToScan = false) {
+    const state = passwordLoginPollingState;
+    if (state.completed) return togglePasswordLogin();
+    if (state.cancelling) return;
+    state.cancelling = true;
+    state.timedOut = timedOut;
+    state.switchToScan = switchToScan;
+    document.getElementById('passwordLoginCancel').disabled = true;
+    showPasswordLoginStatus(timedOut ? '等待登录超时，正在取消…' : '正在取消登录…', 'warning');
+    // 提交尚未返回时保留取消意图，收到任务编号后立即请求取消。
+    if (!state.sessionId) return;
+    try {
+        const data = await passwordLoginRequest(state, '/cancel/' + encodeURIComponent(state.sessionId), {method: 'POST'});
+        if (data.status === 'saving') {
+            state.switchToScan = false;
+            if (timedOut) return finishPasswordLogin(state, '已开始保存，无法取消。请稍后查看账号列表。', 'warning');
+            state.cancelling = false;
+            showPasswordLoginStatus('已开始保存，无法取消，请稍候。');
+            return;
+        }
+        passwordLoginResult(state, data);
+    } catch {
+        finishPasswordLogin(state, '未能确认取消结果，服务器可能仍在处理。请稍后查看账号列表。', 'warning');
+    }
+}
+
 async function handlePasswordLogin(event) {
     event.preventDefault();
-    
+    if (!passwordLoginPollingState.completed) return;
     const accountId = document.getElementById('passwordLoginAccountId').value.trim();
     const account = document.getElementById('passwordLoginAccount').value.trim();
     const password = document.getElementById('passwordLoginPassword').value;
     const showBrowser = document.getElementById('passwordLoginShowBrowser').checked;
-    
     if (!accountId || !account || !password) {
-        showToast('请填写完整的登录信息', 'warning');
-        return;
+        return showPasswordLoginStatus('请填写完整的登录信息。', 'warning');
     }
-    
-    // 禁用提交按钮，显示加载状态
-    const submitBtn = event.target.querySelector('button[type="submit"]');
-    const originalText = submitBtn.innerHTML;
-    submitBtn.disabled = true;
-    submitBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>登录中...';
-    
+    const state = {token: getAuthToken(), started: Date.now(), completed: false, failures: 0};
+    passwordLoginPollingState = state;
+    setPasswordLoginBusy(true);
+    showPasswordLoginStatus('正在提交登录请求…');
     try {
-        const response = await fetch(`${apiBase}/password-login`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                account_id: accountId,
-                account: account,
-                password: password,
-                show_browser: showBrowser
-            })
+        const data = await passwordLoginRequest(state, '', {
+            method: 'POST', body: JSON.stringify({account_id: accountId, account, password, show_browser: showBrowser})
         });
-        
-        const data = await response.json();
-        
-        if (response.ok && data.success && data.session_id) {
-            passwordLoginSessionId = data.session_id;
-            // 开始轮询检查登录状态
-            startPasswordLoginCheck();
-        } else {
-            showToast(data.message || '登录失败，请检查账号密码是否正确', 'danger');
-            submitBtn.disabled = false;
-            submitBtn.innerHTML = originalText;
+        if (state.completed) return;
+        if (!data.success || !data.session_id) {
+            if (data.status) return passwordLoginResult(state, data);
+            return finishPasswordLogin(state, data.message || '无法启动登录，请稍后重试。');
         }
-    } catch (error) {
-        console.error('账号密码登录失败:', error);
-        showToast('网络错误，请重试', 'danger');
-        submitBtn.disabled = false;
-        submitBtn.innerHTML = originalText;
+        state.sessionId = data.session_id;
+        state.timer = setInterval(() => checkPasswordLoginStatus(state), 2000);
+        state.limit = setTimeout(() => {
+            if (state === passwordLoginPollingState && !state.completed) void cancelPasswordLogin(true);
+        }, 10 * 60 * 1000);
+        if (state.cancelling) {
+            state.cancelling = false;
+            return cancelPasswordLogin(state.timedOut, state.switchToScan);
+        }
+        showPasswordLoginStatus('已收到请求，正在准备登录。');
+        void checkPasswordLoginStatus(state);
+    } catch {
+        finishPasswordLogin(state, '登录请求超时或网络异常，无法确认是否已受理。请查看账号列表，避免重复提交。', 'warning');
     }
 }
 
-// 开始检查账号密码登录状态
-function startPasswordLoginCheck() {
-    clearPasswordLoginCheck();
-
-    passwordLoginPollingState = {
-        sessionId: passwordLoginSessionId,
-        inFlight: false,
-        completed: false
-    };
-
-    passwordLoginCheckInterval = setInterval(checkPasswordLoginStatus, 2000); // 每2秒检查一次
-    checkPasswordLoginStatus();
-}
-
-// 检查账号密码登录状态
-async function checkPasswordLoginStatus() {
-    if (!passwordLoginSessionId || passwordLoginPollingState.completed || passwordLoginPollingState.inFlight) return;
-
-    const sessionId = passwordLoginSessionId;
-    passwordLoginPollingState.inFlight = true;
-    
+async function checkPasswordLoginStatus(state) {
+    if (state.completed || state.cancelling) return;
+    const elapsed = Math.floor((Date.now() - state.started) / 1000);
+    document.getElementById('passwordLoginElapsed').textContent = '已等待 ' + elapsed + ' 秒';
+    if (state.inFlight) return;
+    state.inFlight = true;
     try {
-        const response = await fetch(`${apiBase}/password-login/check/${sessionId}`, {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
+        const data = await passwordLoginRequest(state, '/check/' + encodeURIComponent(state.sessionId));
+        if (state.completed || state.cancelling) return;
+        state.failures = 0;
+        if (data.status === 'verification_required') {
+            showPasswordLoginStatus('闲鱼要求身份验证，请查看弹窗。关闭弹窗将取消本次登录。', 'warning');
+            const key = JSON.stringify([data.screenshot_path, data.verification_url, data.qr_code_url, data.verification_type]);
+            if (state.verifying !== key) {
+                showPasswordLoginQRCode(data.screenshot_path || data.verification_url || data.qr_code_url,
+                    data.screenshot_path, data.verification_type);
+                state.verifying = key;
             }
-        });
-        
-        if (response.ok) {
-            const data = await response.json();
-
-            if (passwordLoginPollingState.sessionId !== sessionId || passwordLoginPollingState.completed) {
-                return;
+        } else if (data.status === 'processing') {
+            if (state.verifying) {
+                closePasswordLoginQRModal();
+                state.verifying = null;
             }
-
-            console.log('账号密码登录状态检查:', data); // 调试日志
-            
-            switch (data.status) {
-                case 'processing':
-                    // 处理中，继续等待
-                    break;
-                case 'verification_required':
-                    // 需要身份验证，显示验证截图或链接
-                    showPasswordLoginQRCode(
-                        data.screenshot_path || data.verification_url || data.qr_code_url,
-                        data.screenshot_path,
-                        data.verification_type
-                    );
-                    // 继续监控（人脸认证后需要继续等待登录完成）
-                    break;
-                case 'success':
-                    // 登录成功
-                    passwordLoginPollingState.completed = true;
-                    clearPasswordLoginCheck();
-                    handlePasswordLoginSuccess(data);
-                    break;
-                case 'failed':
-                    // 登录失败
-                    passwordLoginPollingState.completed = true;
-                    clearPasswordLoginCheck();
-                    handlePasswordLoginFailure(data);
-                    break;
-                case 'cancelled':
-                    passwordLoginPollingState.completed = true;
-                    clearPasswordLoginCheck();
-                    closePasswordLoginQRModal();
-                    showToast(data.message || '登录已取消', 'info');
-                    resetPasswordLoginForm();
-                    break;
-                case 'not_found':
-                case 'forbidden':
-                case 'error':
-                    // 错误情况
-                    passwordLoginPollingState.completed = true;
-                    clearPasswordLoginCheck();
-                    closePasswordLoginQRModal();
-                    showToast(data.message || '登录检查失败', 'danger');
-                    resetPasswordLoginForm();
-                    break;
-            }
+            const manual = data.phase === 'manual_verification';
+            const remaining = Number(data.remaining_seconds);
+            const slow = elapsed >= 30 && !manual && data.phase !== 'saving';
+            let message = data.message || '正在等待闲鱼返回登录结果。';
+            if (manual && remaining > 0) message += ' 本轮验证还剩约 ' + remaining + ' 秒。';
+            if (slow) message += ' 等待时间较长，可以取消后改用扫码登录。';
+            document.getElementById('passwordLoginCancel').disabled = data.phase === 'saving';
+            showPasswordLoginStatus(message, manual || slow ? 'warning' : 'info');
+            document.getElementById('passwordLoginSwitch').hidden = !manual;
         } else {
-            // 响应不OK时也尝试解析错误消息
-            try {
-                const errorData = await response.json();
-                passwordLoginPollingState.completed = true;
-                clearPasswordLoginCheck();
-                closePasswordLoginQRModal();
-                showToast(errorData.message || '登录检查失败', 'danger');
-                resetPasswordLoginForm();
-            } catch (e) {
-                passwordLoginPollingState.completed = true;
-                clearPasswordLoginCheck();
-                closePasswordLoginQRModal();
-                showToast('登录检查失败，请重试', 'danger');
-                resetPasswordLoginForm();
-            }
+            passwordLoginResult(state, data);
         }
-    } catch (error) {
-        console.error('检查账号密码登录状态失败:', error);
-        passwordLoginPollingState.completed = true;
-        clearPasswordLoginCheck();
-        closePasswordLoginQRModal();
-        showToast('网络错误，请重试', 'danger');
-        resetPasswordLoginForm();
+    } catch {
+        if (state.completed || state.cancelling) return;
+        if (++state.failures >= 3) {
+            finishPasswordLogin(state, '连续查询失败，已停止等待。服务器可能仍在处理，请稍后查看账号列表。', 'warning');
+        } else {
+            showPasswordLoginStatus('网络异常，正在重新查询登录结果，无需再次提交。', 'warning');
+        }
     } finally {
-        if (passwordLoginPollingState.sessionId === sessionId) {
-            passwordLoginPollingState.inFlight = false;
-        }
+        state.inFlight = false;
     }
 }
 
@@ -16248,6 +16284,8 @@ function bindPasswordLoginQRModalEvents(modalElement) {
     }
 
     modalElement.addEventListener('hidden.bs.modal', function () {
+        const hint = modalElement.querySelector?.('#passwordLoginCloseHint');
+        if (hint) hint.hidden = true;
         if (typeof stopAccountVerificationPolling === 'function') {
             stopAccountVerificationPolling();
         }
@@ -16257,12 +16295,9 @@ function bindPasswordLoginQRModalEvents(modalElement) {
             return;
         }
 
-        if (passwordLoginPollingState.sessionId && !passwordLoginPollingState.completed) {
-            const activeSessionId = passwordLoginPollingState.sessionId;
-            passwordLoginPollingState.completed = true;
-            passwordLoginPollingState.inFlight = false;
-            resetPasswordLoginForm();
-            void cancelPasswordLoginSession(activeSessionId, '登录');
+        if (passwordLoginPollingState.verifying && !passwordLoginPollingState.completed) {
+            passwordLoginPollingState.verifying = null;
+            void cancelPasswordLogin();
             return;
         }
 
@@ -16324,11 +16359,17 @@ function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationTy
     const linkButton = document.getElementById('passwordLoginVerificationLink');
     const statusText = document.getElementById('passwordLoginQRStatusText');
     const verificationTypeLabel = getPasswordLoginVerificationTypeLabel(verificationType);
-    
+    const cancelHint = document.getElementById('passwordLoginCloseHint');
+    if (cancelHint) cancelHint.hidden = passwordLoginPollingState.completed;
+
     if (screenshotPath) {
         // 显示截图
         if (screenshotImg) {
-            screenshotImg.src = `${normalizeStaticAssetPath(screenshotPath)}?t=${new Date().getTime()}`;
+            screenshotImg.onerror = () => {
+                screenshotImg.style.display = 'none';
+                setPasswordLoginQRModalStatus('验证图片加载失败。请检查网络，或关闭弹窗后改用扫码登录。');
+            };
+            screenshotImg.src = normalizeStaticAssetPath(screenshotPath) + '?t=' + Date.now();
             screenshotImg.style.display = 'block';
             screenshotImg.alt = `${verificationTypeLabel}截图`;
         }
@@ -16391,7 +16432,8 @@ function closePasswordLoginQRModal() {
 
     const screenshotImg = document.getElementById('passwordLoginScreenshotImg');
     if (screenshotImg) {
-        screenshotImg.src = '';
+        screenshotImg.onerror = null;
+        screenshotImg.removeAttribute('src');
         screenshotImg.style.display = 'none';
     }
 
@@ -16442,12 +16484,12 @@ function createPasswordLoginQRModal() {
                         <!-- 截图显示区域 -->
                         <div id="passwordLoginScreenshotContainer" class="mb-3 d-flex justify-content-center">
                             <img id="passwordLoginScreenshotImg" src="" alt="验证截图" 
-                                 class="img-fluid" style="display: none; max-width: 400px; height: auto; border: 2px solid #ddd; border-radius: 8px;">
+                                 class="img-fluid" style="display: none; max-width: min(100%, 400px); height: auto; border: 2px solid #ddd; border-radius: 8px;">
                         </div>
                         
                         <!-- 验证链接按钮（回退方案） -->
                         <div id="passwordLoginLinkContainer" class="mt-4">
-                            <a id="passwordLoginVerificationLink" href="#" target="_blank" 
+                            <a id="passwordLoginVerificationLink" href="#" target="_blank" rel="noopener noreferrer"
                                class="btn btn-warning btn-lg" style="display: none;">
                                 <i class="bi bi-shield-check me-2"></i>
                                 打开兜底验证页面
@@ -16456,7 +16498,8 @@ function createPasswordLoginQRModal() {
                         
                         <div class="alert alert-info mt-3">
                             <i class="bi bi-info-circle me-2"></i>
-                            <small>验证完成后，系统将自动检测并继续登录流程</small>
+                            <small>验证完成后，系统将自动检测并继续登录流程。</small>
+                            <small id="passwordLoginCloseHint" hidden>关闭此窗口将取消本次登录。</small>
                         </div>
                     </div>
                 </div>
@@ -16466,65 +16509,6 @@ function createPasswordLoginQRModal() {
     
     document.body.insertAdjacentHTML('beforeend', modalHtml);
     bindPasswordLoginQRModalEvents(document.getElementById('passwordLoginQRModal'));
-}
-
-// 处理账号密码登录成功
-function handlePasswordLoginSuccess(data) {
-    // 关闭二维码模态框
-    closePasswordLoginQRModal();
-    
-    showToast(`账号 ${data.account_id} 登录成功！`, 'success');
-    
-    // 隐藏表单
-    togglePasswordLogin();
-    
-    // 刷新账号列表
-    loadCookies();
-    
-    // 重置表单
-    resetPasswordLoginForm();
-}
-
-// 处理账号密码登录失败
-function handlePasswordLoginFailure(data) {
-    console.log('账号密码登录失败，错误数据:', data); // 调试日志
-    
-    // 关闭二维码模态框
-    closePasswordLoginQRModal();
-    
-    // 优先使用 message，如果没有则使用 error 字段
-    const errorMessage = data.message || data.error || '登录失败，请检查账号密码是否正确';
-    console.log('显示错误消息:', errorMessage); // 调试日志
-    
-    showToast(errorMessage, 'danger');  // 使用 'danger' 而不是 'error'，因为 Bootstrap 使用 'danger' 作为错误类型
-    
-    // 重置表单
-    resetPasswordLoginForm();
-}
-
-// 清理账号密码登录检查
-function clearPasswordLoginCheck() {
-    if (passwordLoginCheckInterval) {
-        clearInterval(passwordLoginCheckInterval);
-        passwordLoginCheckInterval = null;
-    }
-}
-
-// 重置账号密码登录表单
-function resetPasswordLoginForm() {
-    passwordLoginSessionId = null;
-    clearPasswordLoginCheck();
-    passwordLoginPollingState = {
-        sessionId: null,
-        inFlight: false,
-        completed: false
-    };
-    
-    const submitBtn = document.querySelector('#passwordLoginFormElement button[type="submit"]');
-    if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.innerHTML = '<i class="bi bi-box-arrow-in-right me-1"></i>开始登录';
-    }
 }
 
 // ========================= 扫码登录相关函数 =========================

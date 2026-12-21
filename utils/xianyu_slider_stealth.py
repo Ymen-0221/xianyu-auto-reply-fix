@@ -9737,6 +9737,7 @@ class XianyuSliderStealth:
             )
             _, slider_button, _ = self.find_slider_elements(fast_mode=True)
             deadline = time.time() + getattr(self, 'manual_slider_timeout', 180)
+            self.manual_verification_deadline = deadline  # 仅用于显示当前人工验证等待时间
             while time.time() < deadline:
                 try:
                     if self.page is None or self.page.is_closed():
@@ -9749,6 +9750,7 @@ class XianyuSliderStealth:
                             page=self.page,
                             preferred_domain_suffixes=('goofish.com',),
                         )
+                        self.manual_verification_deadline = None
                         logger.success(f"【{self.pure_user_id}】人工滑块验证成功")
                         return True
                 except Exception as manual_check_error:
@@ -9756,6 +9758,7 @@ class XianyuSliderStealth:
                         f"【{self.pure_user_id}】等待人工滑块结果: {manual_check_error}"
                     )
                 time.sleep(1)
+            self.manual_verification_deadline = None
             logger.warning(f"【{self.pure_user_id}】等待人工滑块验证超时或窗口已关闭")
             self._manual_success_cookies = None
             return False
@@ -13043,6 +13046,7 @@ class XianyuSliderStealth:
                     )
                     success = False
                     deadline = time.time() + getattr(self, 'manual_slider_timeout', 180)
+                    self.manual_verification_deadline = deadline  # 仅用于显示当前人工验证等待时间
                     while time.time() < deadline:
                         try:
                             if self.page.is_closed():
@@ -13064,6 +13068,7 @@ class XianyuSliderStealth:
                                 f"【{self.pure_user_id}】等待人工滑块结果: {manual_check_error}"
                             )
                         time.sleep(1)
+                    self.manual_verification_deadline = None
                     if not success:
                         self._manual_success_cookies = None
                         logger.warning(f"【{self.pure_user_id}】等待人工滑块验证超时或窗口已关闭")

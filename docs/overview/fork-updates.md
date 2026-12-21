@@ -39,6 +39,7 @@
 | 上游新接口与后台发布对账的权限适配 | utils/access_control.py、reply_server.py、publish_reconcile_task.py、static/index.html、tests/test_user_permissions.py、tests/test_publish_reconcile.py、tests/test_verification_screenshot_freshness.py | 外部授权同时检查有效功能权限与 Token 范围。检查账号摘要与后台选择器、图片与文本客服权限、卡券联动建规则、撤权及账号移交后的对账、超时确认后的 SKU 独立报价。验证截图测试在独立库建用户，保留实际授权流程。 |
 | 新版外部授权的测试适配 | tests/test_delivery_rule_item_binding.py、tests/test_item_sync_jobs.py、tests/test_external_delivery_control.py | 用临时会话验证发货规则增改，模拟商品任务时断言 products:read。后台专属接口和匿名请求返回 401，共用接口对缺少对应读取范围的订单授权返回 403。 |
 | 订单收货信息 | utils/order_recipient.py、utils/order_shipping.py、utils/order_detail_fetcher.py、utils/order_history_sync.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{order-shipping,app}.js、tests/test_order_shipping.py、tests/test_api_card_manual_delivery.py | 核对发货前改址、失败重试、并发刷新、首件锁定、补确认、旧库升级与发货后状态回退。模拟卖家详情、历史列表、实时订单和刷新。核对错单与冲突、规格隔离、密文、权限、快照、补录、备份恢复。用 Chromium 在桌面和窄屏验证掩码、查看、编辑、刷新和清除。 |
+| 账密登录进度与取消 | reply_server.py、utils/xianyu_slider_stealth.py、static/index.html、static/js/app.js、tests/test_password_login_feedback.py | 在隔离库与模拟 Chromium 页面核对桌面、窄屏、等待阶段、手动验证倒计时、取消后主动切换扫码、登录过期、网络中断、旧响应、保存与取消互斥、失败原因脱敏和弹窗。只显示既有人工验证等待时间，平台验证要求不变，不自动重交账密。无配置与数据库变更。 |
 
 ### 订单收货信息升级与回滚
 

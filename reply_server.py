@@ -22,6 +22,7 @@ import pandas as pd
 import io
 import asyncio
 import concurrent.futures
+from threading import Lock
 import queue
 from collections import defaultdict
 
@@ -958,7 +959,9 @@ def get_ip_failure_count(client_ip: str) -> int:
 
 
 # 账号密码登录会话管理
-password_login_sessions = {}  # {session_id: {'account_id': str, 'account': str, 'show_browser': bool, 'status': str, 'verification_url': str, 'qr_code_url': str, 'slider_instance': object, 'task': asyncio.Task, 'timestamp': float}}
+password_login_sessions = {}
+# HTTP 线程和登录线程共享终态与保存边界。锁内不执行 I/O。
+_password_login_state_lock = Lock()
 password_login_locks = defaultdict(lambda: asyncio.Lock())
 manual_cookie_import_sessions = {}  # {session_id: {'account_id': str, 'status': str, 'verification_url': str, 'screenshot_path': str, 'slider_instance': object, 'task': asyncio.Task, 'timestamp': float}}
 manual_cookie_import_locks = defaultdict(lambda: asyncio.Lock())
@@ -5807,34 +5810,60 @@ def _close_password_login_pending_verification_risk_logs(
 
 
 def _set_password_login_session_status(session_id: str, status: str, **fields):
-    session = password_login_sessions.get(session_id)
-    if not session:
-        return False
+    with _password_login_state_lock:
+        session = password_login_sessions.get(session_id)
+        if not session or session.get('status') in PASSWORD_LOGIN_TERMINAL_STATUSES:
+            return False
+        if session.get('phase') == 'saving' and status not in ('success', 'failed'):
+            return False
+        if status == 'success':
+            fields.update(error=None)
+        if status in ('success', 'cancelled'):
+            # 取消时保留后台清理所需的路径，不再向页面返回截图。
+            if status == 'cancelled' and session.get('screenshot_path'):
+                fields['cleanup_screenshot_path'] = session['screenshot_path']
+            fields.update(verification_url=None, screenshot_path=None, qr_code_url=None, verification_type=None)
+        session.update(status=status, completed_at=time.time() if status in PASSWORD_LOGIN_TERMINAL_STATUSES else None,
+                       **fields)
+        return True
 
-    current_status = str(session.get('status') or '').strip().lower()
-    next_status = str(status or '').strip().lower()
-    if current_status in PASSWORD_LOGIN_TERMINAL_STATUSES and next_status != current_status:
-        logger.info(
-            f"忽略密码登录会话终态回退: session_id={session_id}, current_status={current_status}, next_status={next_status}"
-        )
-        return False
 
-    session['status'] = status
-    session.update(fields)
+def _password_login_failure_hint(error):
+    """仅返回可展示的原因，不把内部异常、验证地址或任务标识交给页面。"""
+    reason = str(error or '')
+    if _is_password_login_verification_timeout_message(reason) or '验证页面已失效' in reason:
+        return '闲鱼身份验证已超时或失效，请重新发起登录，或改用扫码登录。'
+    if any(part in reason for part in ('账号密码错误', '账号或密码错误', '用户名或密码错误', '账密错误')):
+        return '闲鱼提示账号或密码错误，请核对后重试。'
+    if '认证恢复流程进行中' in reason or '正在执行手动刷新' in reason:
+        return '该账号已有登录或验证任务，请等待任务结束后再试。'
+    if '滑块' in reason or '人工验证' in reason:
+        return '未完成闲鱼安全验证，请改用扫码登录。'
+    if '预检失败' in reason or '核心字段' in reason:
+        return '登录结果未通过检查，账号未更新。请稍后重试或改用扫码登录。'
+    if '保存账号信息失败' in reason:
+        return '账号信息保存失败，请检查账号 ID 后重试。'
+    if '超时' in reason or 'timeout' in reason.lower():
+        return '等待闲鱼响应超时，请稍后重试或改用扫码登录。'
+    if '浏览器' in reason:
+        return '服务器登录浏览器遇到问题，请稍后重试或改用扫码登录。'
+    return '未能完成闲鱼登录，请在闲鱼 App 查看安全提示，或改用扫码登录。'
 
-    if next_status == 'success':
-        session['error'] = None
-        session['verification_url'] = None
-        session['screenshot_path'] = None
-        session['qr_code_url'] = None
-        session['verification_type'] = None
 
-    if next_status in PASSWORD_LOGIN_TERMINAL_STATUSES:
-        session['completed_at'] = time.time()
-    else:
-        session['completed_at'] = None
-
-    return True
+def _password_login_wait_status(session, now):
+    if session.get('phase') == 'saving':
+        return dict(status='processing', phase='saving', message='正在保存账号信息，请稍候。')
+    worker = session.get('slider_instance')
+    deadline = getattr(worker, 'manual_verification_deadline', None)
+    if isinstance(deadline, (float, int)) and deadline > now:
+        return dict(status='processing', phase='manual_verification',
+                    remaining_seconds=max(1, int(deadline - now)),
+                    message='闲鱼要求手动完成滑块验证。当前页面无法操作服务器上的滑块，建议取消后改用扫码登录。')
+    if session.get('status') == 'verification_required':
+        return None
+    if worker is None:
+        return dict(status='processing', phase='starting', message='已收到请求，正在准备登录。')
+    return dict(status='processing', phase='waiting', message='正在等待闲鱼返回登录结果。')
 
 
 def _finalize_password_login_session_failure(
@@ -5857,12 +5886,8 @@ def _finalize_password_login_session_failure(
             verification_type=None,
         )
 
-    _set_password_login_session_status(
-        session_id,
-        'failed',
-        error=error_message,
-        **extra_fields,
-    )
+    if not _set_password_login_session_status(session_id, 'failed', error=error_message, **extra_fields):
+        return False
     _update_session_risk_log(
         session_id,
         'failed',
@@ -6038,7 +6063,9 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
     manual_refresh_preflight_timeout = 45.0
     request_loop = asyncio.get_running_loop()
     try:
-        log_with_user('info', f"开始执行账号密码登录任务: {session_id}, 账号: {account_id}", current_user)
+        if password_login_sessions.get(session_id, {}).get('status') != 'processing':
+            return
+        logger.info("开始执行账号密码登录任务")
 
         from XianyuAutoAsync import XianyuLive
 
@@ -6114,6 +6141,8 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                 verification_type: 验证类型
             """
             try:
+                if password_login_sessions.get(session_id, {}).get('status') in PASSWORD_LOGIN_TERMINAL_STATUSES:
+                    return
                 # 优先使用新的截图路径参数
                 actual_screenshot_path = screenshot_path_new if screenshot_path_new else screenshot_path
                 verification_type_label = resolve_verification_type_label(
@@ -6124,21 +6153,22 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
 
                 if _is_password_login_verification_timeout_message(message):
                     _finalize_password_login_session_failure(session_id, message)
-                    log_with_user('warning', f"密码登录会话检测到失效验证页，直接标记失败: {session_id}", current_user)
+                    logger.warning("密码登录会话检测到失效验证页")
                     return
                 
                 # 优先使用截图路径，如果没有截图则使用验证链接
                 if actual_screenshot_path and os.path.exists(actual_screenshot_path):
                     # 更新会话状态，保存截图路径
-                    _set_password_login_session_status(
+                    if not _set_password_login_session_status(
                         session_id,
                         'verification_required',
                         screenshot_path=actual_screenshot_path,
                         verification_url=None,
                         qr_code_url=None,
                         verification_type=verification_type_label,
-                    )
-                    log_with_user('info', f"账号验证截图已保存: {session_id}, 路径: {actual_screenshot_path}", current_user)
+                    ):
+                        return
+                    logger.info("账号验证截图已就绪")
                     
                     # 发送通知到用户配置的渠道
                     def send_face_verification_notification():
@@ -6177,15 +6207,16 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                     log_with_user('info', f"已启动账号验证通知发送线程: {account_id}", current_user)
                 elif verification_url:
                     # 如果没有截图，使用验证链接（兼容旧版本）
-                    _set_password_login_session_status(
+                    if not _set_password_login_session_status(
                         session_id,
                         'verification_required',
                         verification_url=verification_url,
                         screenshot_path=None,
                         qr_code_url=None,
                         verification_type=verification_type_label,
-                    )
-                    log_with_user('info', f"账号验证链接已保存: {session_id}, URL: {verification_url}", current_user)
+                    ):
+                        return
+                    logger.info("账号验证链接已就绪")
                     
                     # 发送通知到用户配置的渠道
                     def send_face_verification_notification():
@@ -6232,6 +6263,8 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
             from db_manager import db_manager  # 在函数开头导入，避免作用域问题
             from XianyuAutoAsync import XianyuLive
             try:
+                if password_login_sessions.get(session_id, {}).get('status') != 'processing':
+                    return
                 cookies_dict = slider_instance.login_with_password_playwright(
                     account=account,
                     password=password,
@@ -6240,10 +6273,12 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                     force_clean_context=is_refresh_mode
                 )
                 
+                if password_login_sessions.get(session_id, {}).get('status') in PASSWORD_LOGIN_TERMINAL_STATUSES:
+                    return
                 if cookies_dict is None:
-                    failure_message = slider_instance.last_login_error or '登录失败，请检查账号密码是否正确'
+                    failure_message = slider_instance.last_login_error or '未能完成登录'
                     _finalize_password_login_session_failure(session_id, failure_message)
-                    log_with_user('error', f"账号密码登录失败: {account_id}, 错误: {failure_message}", current_user)
+                    logger.warning(_password_login_failure_hint(failure_message))
                     return
                 
                 log_with_user('info', f"账号密码登录成功，获取到 {len(cookies_dict)} 个Cookie字段: {account_id}", current_user)
@@ -6372,6 +6407,9 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                         )
                         return
                 
+                # 与取消请求互斥，取消先发生时丢弃迟到结果，写入开始后不虚报取消。
+                if not _set_password_login_session_status(session_id, 'processing', phase='saving'):
+                    return
                 # 保存账号密码和Cookie到数据库
                 # 使用 update_cookie_account_info 来保存，它会自动处理新账号和现有账号的情况
                 # 注意：刷新模式下不更新 show_browser，避免临时调试选项被永久保存
@@ -6390,8 +6428,9 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
                     else:
                         log_with_user('info', f"现有账号Cookie和账号密码已更新: {account_id}", current_user)
                 else:
-                    log_with_user('error', f"保存账号信息失败: {account_id}", current_user)
-                
+                    _finalize_password_login_session_failure(session_id, '保存账号信息失败')
+                    return
+
                 # 统一走 CookieManager，确保任务登记、实例切换和运行态一致
                 if cookie_manager.manager:
                     try:
@@ -6535,10 +6574,7 @@ async def _execute_password_login(session_id: str, account_id: str, account: str
             except Exception as e:
                 error_msg = str(e)
                 _finalize_password_login_session_failure(session_id, error_msg)
-                log_with_user('error', f"账号密码登录失败: {account_id}, 错误: {error_msg}", current_user)
-                logger.info(f"会话 {session_id} 状态已更新为 failed，错误消息: {error_msg}")  # 添加日志确认状态更新
-                import traceback
-                logger.error(traceback.format_exc())
+                logger.error(f"账号密码登录失败: {type(e).__name__}")
             finally:
                 # 清理实例（释放并发槽位）
                 try:
@@ -6983,7 +7019,7 @@ async def password_login(
             if not show_browser_specified:
                 show_browser = cookie_info.get('show_browser', False)
 
-            log_with_user('info', f"刷新Cookie模式: {account_id}, 用户名: {account}, show_browser: {show_browser}", current_user)
+            logger.info("使用已保存的登录信息刷新账号")
 
             if XianyuLive.is_manual_refresh_active(account_id):
                 return {'success': False, 'message': f'账号 {account_id} 正在执行手动刷新，请稍候再试'}
@@ -6991,7 +7027,7 @@ async def password_login(
         if not account_id or not account or not password:
             return {'success': False, 'message': '账号ID、登录账号和密码不能为空'}
 
-        log_with_user('info', f"开始账号密码登录: {account_id}, 账号: {account}", current_user)
+        logger.info("开始账号密码登录")
         
         # 生成会话ID
         session_id = secrets.token_urlsafe(16)
@@ -7024,7 +7060,6 @@ async def password_login(
         # 创建登录会话
         password_login_sessions[session_id] = {
             'account_id': account_id,
-            'account': account,
             'show_browser': show_browser,
             'refresh_mode': refresh_mode,  # 保存刷新模式标志
             'risk_control_log_id': risk_log_id if refresh_mode else None,  # 风控日志ID
@@ -7055,10 +7090,8 @@ async def password_login(
         }
         
     except Exception as e:
-        log_with_user('error', f"账号密码登录异常: {str(e)}", current_user)
-        import traceback
-        logger.error(traceback.format_exc())
-        return {'success': False, 'message': f'登录失败: {str(e)}'}
+        logger.error(f"账号密码登录异常: {type(e).__name__}")
+        return {'success': False, 'message': '无法启动登录任务，请稍后重试。'}
 
 
 @app.get("/password-login/check/{session_id}")
@@ -7079,31 +7112,36 @@ async def check_password_login_status(
         for sid in expired_sessions:
             expired_session = password_login_sessions.get(sid)
             if expired_session:
-                expired_screenshot_path = expired_session.get('screenshot_path')
+                expired_screenshot_path = expired_session.get('screenshot_path') or expired_session.get('cleanup_screenshot_path')
                 if expired_screenshot_path:
                     try:
                         from utils.image_utils import image_manager
                         if image_manager.delete_image(expired_screenshot_path):
-                            log_with_user('info', f"密码登录会话过期，已删除验证截图: {expired_screenshot_path}", current_user)
+                            logger.info('密码登录会话过期，已删除验证截图')
                         else:
-                            log_with_user('warning', f"密码登录会话过期，但删除验证截图失败: {expired_screenshot_path}", current_user)
+                            logger.warning('密码登录会话已过期，无法删除验证截图')
                     except Exception as cleanup_err:
-                        log_with_user('error', f"清理过期密码登录截图时出错: {str(cleanup_err)}", current_user)
+                        logger.warning(f'清理过期密码登录截图时出错: {type(cleanup_err).__name__}')
             if sid in password_login_sessions:
                 del password_login_sessions[sid]
         
         if session_id not in password_login_sessions:
             return {'status': 'not_found', 'message': '会话不存在或已过期'}
         
-        session = password_login_sessions[session_id]
-        
+        with _password_login_state_lock:
+            session = password_login_sessions[session_id].copy()
+
         # 检查用户权限（管理员与会话所属用户均可查询进度，与验证截图查看权限对齐）
         is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
         if not is_admin and session['user_id'] != current_user['user_id']:
             return {'status': 'forbidden', 'message': '无权限访问该会话'}
         
         status = session['status']
-        
+        if status in ('processing', 'verification_required'):
+            waiting = _password_login_wait_status(session, current_time)
+            if waiting:
+                return waiting
+
         if status == 'verification_required':
             # 需要身份验证
             screenshot_path = session.get('screenshot_path')
@@ -7126,28 +7164,15 @@ async def check_password_login_status(
                 'cookie_count': session.get('cookie_count', 0)
             }
         elif status == 'failed':
-            error_msg = session.get('error', '登录失败')
-            log_with_user('info', f"返回登录失败状态: {session_id}, 错误消息: {error_msg}", current_user)  # 添加日志
-            return {
-                'status': 'failed',
-                'message': error_msg,
-                'error': error_msg  # 也包含error字段，确保前端能获取到
-            }
+            message = _password_login_failure_hint(session.get('error'))
+            return dict(status='failed', message=message, error=message)
         elif status == 'cancelled':
-            return {
-                'status': 'cancelled',
-                'message': session.get('error') or '登录已取消'
-            }
-        else:
-            # 处理中
-            return {
-                'status': 'processing',
-                'message': '登录处理中，请稍候...'
-            }
-        
+            return dict(status='cancelled', message='登录已取消')
+        return dict(status='error', message='登录状态异常，请稍后查看账号列表。')
+
     except Exception as e:
-        log_with_user('error', f"检查账号密码登录状态异常: {str(e)}", current_user)
-        return {'status': 'error', 'message': str(e)}
+        logger.error(f"检查账号密码登录状态异常: {type(e).__name__}")
+        return dict(status='error', message='暂时无法查询登录状态。')
 
 
 @app.post("/password-login/cancel/{session_id}")
@@ -7164,15 +7189,12 @@ async def cancel_password_login(
         if session['user_id'] != current_user['user_id']:
             return {'success': False, 'status': 'forbidden', 'message': '无权限访问该会话'}
 
-        current_status = str(session.get('status') or '').strip().lower()
-        if current_status in PASSWORD_LOGIN_TERMINAL_STATUSES:
-            return {
-                'success': True,
-                'status': current_status,
-                'message': session.get('error') or '会话已结束'
-            }
+        if not _set_password_login_session_status(session_id, 'cancelled', error='用户取消登录'):
+            status = session['status']
+            if status in PASSWORD_LOGIN_TERMINAL_STATUSES:
+                return dict(success=True, status=status, message='会话已结束')
+            return dict(success=False, status='saving', message='已开始保存，无法取消，请稍候。')
 
-        _set_password_login_session_status(session_id, 'cancelled', error='用户取消登录')
         _update_session_risk_log(session_id, 'failed', error_message='用户取消登录')
         _close_password_login_pending_verification_risk_logs(
             session_id,
@@ -7184,10 +7206,9 @@ async def cancel_password_login(
         slider_instance = session.get('slider_instance')
         if slider_instance:
             try:
-                slider_instance.close_browser()
-                log_with_user('info', f"已关闭密码登录浏览器实例: {session_id}", current_user)
+                await asyncio.to_thread(slider_instance.close_browser)
             except Exception as close_err:
-                log_with_user('warning', f"关闭密码登录浏览器实例失败: {session_id}, 错误: {close_err}", current_user)
+                logger.warning(f"关闭登录浏览器失败: {type(close_err).__name__}")
 
         return {
             'success': True,
@@ -7195,10 +7216,8 @@ async def cancel_password_login(
             'message': '登录已取消'
         }
     except Exception as exc:
-        log_with_user('error', f"取消账号密码登录异常: {str(exc)}", current_user)
-        import traceback
-        logger.error(traceback.format_exc())
-        return {'success': False, 'status': 'error', 'message': str(exc)}
+        logger.error(f"取消账号密码登录异常: {type(exc).__name__}")
+        return dict(success=False, status='error', message='无法确认取消结果。')
 
 
 # ========================= 人脸验证截图相关接口 =========================
@@ -7254,6 +7273,8 @@ async def get_account_face_verification_screenshot(
                     'session_id': latest_password_login_session.get('session_id'),
                 }
 
+            if session_status == 'cancelled':
+                return dict(success=False, message='本次登录已取消，无待处理验证。')
             if session_status == 'failed':
                 session_error_message = str(latest_password_login_session.get('error') or '').strip()
                 if _is_password_login_verification_timeout_message(session_error_message):

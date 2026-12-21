@@ -483,7 +483,7 @@
             <!-- 添加方式选择 -->
             <div class="row mb-4">
               <div class="col-12">
-                <div class="d-grid gap-2 d-md-flex justify-content-md-center">
+                <div id="accountAddMethods" class="d-grid gap-2 d-md-flex justify-content-md-center">
                   <button type="button" class="btn btn-lg me-md-2 flex-fill qr-login-btn" onclick="showQRCodeLogin()" style="max-width: 300px;">
                     <i class="bi bi-qr-code me-2"></i>
                     <span class="fw-bold">扫码登录</span>
@@ -526,7 +526,7 @@
             <div id="passwordLoginForm" style="display: none;">
               <div class="alert alert-info">
                 <i class="bi bi-info-circle me-2"></i>
-                <strong>提示：</strong>用于新增账号或重新获取 Cookie，登录成功后会自动保存账密。登录过程中可能出现滑块或人脸验证，请耐心等待。
+                <strong>提示：</strong>登录成功后会自动保存账密。若闲鱼要求在服务器浏览器中手动完成滑块验证，请取消后改用扫码登录。
               </div>
               <form id="passwordLoginFormElement" class="row g-3">
                 <div class="col-md-4">
@@ -553,11 +553,18 @@
                   <button type="submit" class="btn btn-primary">
                     <i class="bi bi-box-arrow-in-right me-1"></i>开始登录
                   </button>
-                  <button type="button" class="btn btn-secondary ms-2" onclick="togglePasswordLogin()">
+                  <button id="passwordLoginCancel" type="button" class="btn btn-secondary ms-2" onclick="cancelPasswordLogin()">
                     <i class="bi bi-x-circle me-1"></i>取消
                   </button>
+                  <small id="passwordLoginElapsed" class="ms-2 text-muted"></small>
                 </div>
               </form>
+              <div id="passwordLoginStatus" class="alert alert-info mt-3 mb-0" role="status" aria-live="polite" hidden>
+                <span id="passwordLoginMessage"></span>
+                <button type="button" id="passwordLoginSwitch" class="btn btn-sm btn-outline-dark ms-1"
+                        onclick="cancelPasswordLogin(false, true)" hidden>取消并改用扫码登录</button>
+                <a id="passwordLoginReauth" class="alert-link" href="/login.html" target="_blank" rel="noopener" hidden>重新登录后台</a>
+              </div>
             </div>
 
             <!-- 手动输入表单（默认隐藏） -->
@@ -5582,7 +5589,7 @@
   </style>
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.12"></script>
+  <script src="/static/js/app.js?v=1.2.13"></script>
   <script src="/static/js/user-permissions.js"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
