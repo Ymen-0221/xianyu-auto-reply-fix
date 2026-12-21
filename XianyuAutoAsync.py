@@ -43,7 +43,7 @@ from utils.notification_dispatcher import (
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
 from utils.ai_item_context import build_ai_item_info
-from utils import ai_memory, sku_delivery
+from utils import ai_memory, ai_product, sku_delivery
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
 
@@ -17472,6 +17472,7 @@ class XianyuLive:
                             logger.info('当前买家和商品处于人工接管的AI暂停期')
                         else:
                             ai_item = ai_memory.effective_item(db_manager,self.cookie_id,chat_id,send_user_id,item_id)
+                            product_stamp = ai_product.stamp(db_manager,self.cookie_id,ai_item)
                             ai_edge = ai_memory.boundary(db_manager,self.cookie_id,chat_id)
                             ai_last = ai_memory.latest(db_manager,self.cookie_id,chat_id)
                             reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id, batch=ai_batch)
@@ -17500,7 +17501,7 @@ class XianyuLive:
                                     if should_block_ai:
                                         logger.warning(
                                             f"[{msg_time}] 【{self.cookie_id}】AI回复发送前命中{matched_names}，"
-                                            f"已执行规则动作并取消发送: {str(reply)[:100]}"
+                                            "已执行规则动作并取消发送"
                                         )
                                         reply = None
                                         reply_source = None
@@ -17517,6 +17518,7 @@ class XianyuLive:
             if reply and reply_source == 'AI':
                 if (AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,ai_item)
                         or pause_manager.is_chat_paused(chat_id,self.cookie_id)
+                        or ai_product.stamp(db_manager,self.cookie_id,ai_item)!=product_stamp
                         or ai_memory.boundary(db_manager,self.cookie_id,chat_id)!=ai_edge
                         or ai_memory.latest(db_manager,self.cookie_id,chat_id)!=ai_last):
                     return
@@ -17557,7 +17559,7 @@ class XianyuLive:
                         return
                     # 记录发出的消息
                     msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-                    logger.info(f"[{msg_time}] 【{reply_source}发出】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {reply}")
+                    logger.info(f"[{msg_time}] 【{reply_source}】文本回复已发送")
                     try:
                         from db_manager import db_manager as _db
                         from chat_event_hub import publish_chat_message
@@ -17570,7 +17572,7 @@ class XianyuLive:
                             sender_id=self.myid, sender_name=self.cookie_id,
                             content=reply, content_type=1,
                             image_url=image_url,
-                            item_id=item_id, direction=1, reply_source=reply_source,
+                            item_id=ai_item if reply_source=='AI' else item_id, direction=1, reply_source=reply_source,
                             media_url=media_url, link_url=link_url, extra_json=extra_json,
                         )
                         if reply_source == 'AI':

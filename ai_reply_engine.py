@@ -19,7 +19,7 @@ from loguru import logger
 from db_manager import db_manager
 from utils.ai_item_context import format_ai_item_context
 from utils.ai_pause import AIPauseStore
-from utils import ai_memory
+from utils import ai_memory, ai_product
 
 
 DEFAULT_MAX_TOKENS = 4096
@@ -72,11 +72,11 @@ class AIReplyEngine:
             
             'tech': '''【技术/产品问题】
 基于商品信息回答，不要自行发挥。
-如果问题超出商品信息范围，回复："等等，这个我需要看一看"''',
+资料不够就指出缺少的信息，不承诺稍后补发或查询。''',
             
             'default': '''【一般咨询】
 基于商品信息回答物流、售后等问题。
-如果问题超出商品信息范围，回复："等等，这个我需要看一看"
+资料不够就指出缺少的信息，不承诺稍后补发或查询。
 如果客户明确询问退款，回复："虚拟产品，一旦发出是不可以退款的"'''
         }
     
@@ -149,7 +149,8 @@ class AIReplyEngine:
 ## 特别注意
 - 用户只是问价格≠用户在砍价，正常回答价格即可
 - 用户咨询售后≠用户要退款，正常解答即可
-- 如果用户的问题超过你的回答范围，比如发图片，可以说"等等，这个问题我需要看看"，不要自己回答
+- 你只能在本次回复中回答，没有后台查找、定时跟进或主动联系买家的能力。即使其他说明要求等待，也不能说稍等、我去找、过会发或已发送。
+- 仅依据本商品已确认资料作答，不编造链接、试用资格、发货进展。缺少信息时明确说明具体缺口或问一个必要问题。试玩地址由程序直接处理，不输出猜测的网址。
 
 请直接输出回复内容，不要输出分析过程。"""
         
@@ -904,6 +905,8 @@ class AIReplyEngine:
 
         system_prompt = self._build_unified_system_prompt(custom_prompts, settings)
         item_desc = format_ai_item_context(item_info)
+        if item_info.get('product_guidance'):
+            item_desc += '\n' + item_info['product_guidance']
 
         context_str = ""
         if context:
@@ -1004,10 +1007,12 @@ class AIReplyEngine:
                                  {'role':'assistant','source':'AI','content':ai_memory.clean(turn.answer)}])
                 context, notes, rounds = ai_memory.compact(rows, opts)
                 messages = self._build_messages(ai_memory.clean(message,4000), item_info, context, rounds, settings, notes)
-                reply = self._dispatch_api_call(settings, messages)
+                current = ai_memory.clean(message,4000)
+                direct,_ = ai_product.direct(ai_product.Knowledge(revision=0),current,context)
+                reply = direct or self._dispatch_api_call(settings, messages)
                 if not reply or not str(reply).strip():
                     raise AIReplyGenerationError("AI返回空内容，请检查模型配置")
-                return str(reply).strip()
+                return direct or ai_product.guard(str(reply).strip(),current,context)
 
             # Keep the old audit trail separate from the actual transcript.
             if not skip_wait:
@@ -1041,7 +1046,10 @@ class AIReplyEngine:
                 # A follow-up without a seller response belongs to the same turn.
                 if context and context[-1]['role']=='user':
                     rounds = max(0,rounds-1)
-                messages = self._build_messages(current,item_info,context,rounds,settings,notes)
+                config,labels = ai_product.context_for(db_manager,cookie_id,item_id,chat_id,opts)
+                direct,reason = ai_product.direct(config,current,context)
+                info = dict(item_info,product_guidance=ai_product.guidance(config,labels))
+                messages = self._build_messages(current,info,context,rounds,settings,notes)
                 if not self._still_current(cookie_id,chat_id,last,edge):
                     return None
                 self.save_conversation(chat_id,cookie_id,user_id,item_id,'user',current)
@@ -1051,14 +1059,15 @@ class AIReplyEngine:
                     ai_memory.preview(db_manager,cookie_id,chat_id,{
                         'history':[f"{ai_memory.label(row)}：{row['content']}" for row in context],
                         'summary':notes, 'current':current, 'time':int(time.time()),
+                        'source':reason or '模型生成', 'topics':labels, 'answer_count':len(config.answers),
                     })
-                reply = self._dispatch_api_call(settings,messages)
+                reply = direct or self._dispatch_api_call(settings,messages)
                 if not reply or not str(reply).strip():
                     raise AIReplyGenerationError("AI返回空内容，请检查模型配置")
                 if pause.remaining(cookie_id,user_id,item_id) or not self._still_current(cookie_id,chat_id,last,edge):
                     return None
                 # Only the transport layer knows whether this candidate will actually be sent.
-                return str(reply).strip()
+                return direct or ai_product.guard(str(reply).strip(),current,context)
 
         except AIReplyGenerationError as e:
             logger.error(f"AI回复生成失败 {cookie_id}: {e.user_message}")

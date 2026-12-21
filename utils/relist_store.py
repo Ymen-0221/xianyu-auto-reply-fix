@@ -259,6 +259,10 @@ class RelistStore:
                     old_item['item_price'],old_item['item_detail'],old_item['ai_prompt'],old_item['is_multi_spec'],old_item['multi_quantity_delivery']))
             self.db.conn.execute("UPDATE item_info SET ai_prompt=CASE WHEN ai_prompt='' THEN ? ELSE ai_prompt END,is_multi_spec=?,multi_quantity_delivery=? WHERE cookie_id=? AND item_id=?",
                                  (old_item['ai_prompt'],old_item['is_multi_spec'],old_item['multi_quantity_delivery'],account,new))
+            # Only seller-confirmed information follows the item. Never copy private history.
+            self.db.conn.execute("""INSERT OR IGNORE INTO ai_product_knowledge(owner,account,item,revision,config)
+                SELECT owner,account,?,revision,config FROM ai_product_knowledge
+                WHERE owner=? AND account=? AND item=?""",(new,rule['user_id'],account,old))
             from utils.sku_delivery import relist
             strict_sku = relist(self.db.conn,rule['user_id'],account,old,new)
             for table in ('keywords','item_replay','xy_personal_blacklist','xy_message_filter_rules'):

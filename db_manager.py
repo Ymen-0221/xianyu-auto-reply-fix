@@ -1218,6 +1218,8 @@ Cookie数量: {cookie_count}
             from utils.ai_pause import initialize_ai_pause_schema
             initialize_ai_pause_schema(cursor)
             ai_memory.initialize(cursor)
+            from utils import ai_product
+            ai_product.initialize(cursor)
             from utils import sku_delivery
             sku_delivery.initialize(cursor)
 
@@ -4259,7 +4261,7 @@ Cookie数量: {cookie_count}
                         'delivery_rules', 'default_replies', 'notification_channels',
                         'message_notifications', 'system_settings', 'item_info',
                         'ai_reply_settings', 'ai_conversations', 'ai_item_cache',
-                        'sku_delivery', 'sku_catalog', 'sku_alerts'
+                        'sku_delivery', 'sku_catalog', 'sku_alerts', 'ai_product_knowledge', 'ai_product_reviewed'
                     ]
 
                     for table in tables:
@@ -4322,6 +4324,8 @@ Cookie数量: {cookie_count}
         'sku_delivery',
         'sku_catalog',
         'sku_alerts',
+        'ai_product_knowledge',
+        'ai_product_reviewed',
     )
     _COOKIE_SECRET_COLUMNS = ('value', 'password', 'proxy_pass')
 
@@ -4533,10 +4537,10 @@ Cookie数量: {cookie_count}
 
                 if user_id is not None:
                     # 用户备份不含卡券，不允许通过导入文件指定卡券 ID。
-                    # 账号重建触发清理前，只保留本库同一用户、同一账号的现有绑定。
-                    retained_sku = {}
-                    for table in ('sku_delivery', 'sku_catalog', 'sku_alerts'):
-                        retained_sku[table] = [
+                    # 账号重建前仅保留本库同一用户、同一账号的发货绑定和商品经验。
+                    retained_account_settings = {}
+                    for table in ('sku_delivery', 'sku_catalog', 'sku_alerts', 'ai_product_knowledge', 'ai_product_reviewed'):
+                        retained_account_settings[table] = [
                             row for row in cursor.execute(
                                 f'SELECT s.* FROM "{table}" s JOIN cookies c ON s.account=c.id AND s.owner=c.user_id WHERE s.owner=?',
                                 (user_id,),
@@ -4564,6 +4568,7 @@ Cookie数量: {cookie_count}
                         'message_notifications', 'notification_channels', 'default_replies',
                         'delivery_rules', 'cards', 'item_info', 'cookie_status', 'keywords',
                         'ai_conversations', 'ai_reply_settings', 'ai_item_cache',
+                        'ai_product_reviewed', 'ai_product_knowledge',
                         'sku_alerts', 'sku_catalog', 'sku_delivery', 'cookies'
                     ]
 
@@ -4590,7 +4595,7 @@ Cookie数量: {cookie_count}
                     )
 
                 if user_id is not None:
-                    for table, saved in retained_sku.items():
+                    for table, saved in retained_account_settings.items():
                         if saved:
                             marks = ','.join('?' for _ in saved[0])
                             cursor.executemany(f'INSERT INTO "{table}" VALUES ({marks})', saved)

@@ -13,7 +13,7 @@ class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.owner = self.db.get_user_by_username('admin')['id']
         self.db.save_cookie('a', 'synthetic-cookie', self.owner)
         with self.db.conn:
-            for table in ('sku_alerts','sku_delivery','sku_catalog','auto_relist_events','auto_relist_rules','publish_logs','delivery_logs','orders','item_info',
+            for table in ('ai_product_knowledge','sku_alerts','sku_delivery','sku_catalog','auto_relist_events','auto_relist_rules','publish_logs','delivery_logs','orders','item_info',
                           'keywords','item_replay','delivery_rules','cards','product_materials'):
                 self.db.conn.execute(f'DELETE FROM {table}')
             self.db.conn.execute("INSERT INTO item_info (cookie_id,item_id,item_title,ai_prompt) VALUES ('a','old','Synthetic item','Keep instructions')")
@@ -37,7 +37,18 @@ class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
     async def run_rule(self):
         return (await self.service.run_once(self.owner,self.rule_id))[0]['status']
 
+    async def test_product_knowledge_moves_without_replacing_target(self):
+        from utils import ai_product as product
+        for item in ('old','new'):
+            self.db.save_item_info('a',item,{'title':'same'})
+            product.save(self.db,self.owner,'a',item,product.Knowledge(revision=0,trial_url='https://example.invalid/'+item))
+        self.assertEqual(await self.run_rule(),'completed')
+        self.assertEqual(product.read(self.db,'a','new')[2].trial_url,'https://example.invalid/new')
+
     async def test_complete_sale_republishes_and_preserves_associations_once(self):
+        from utils import ai_product as product
+        data=product.Knowledge(revision=0,trial_url='https://example.invalid/test')
+        product.save(self.db,self.owner,'a','old',data)
         with self.db.conn:
             self.db.conn.execute("INSERT INTO keywords (cookie_id,item_id,keyword,reply) VALUES ('a','old','hello','reply')")
             self.db.conn.execute("INSERT INTO item_replay (cookie_id,item_id,reply_content) VALUES ('a','old','Special reply')")
@@ -45,6 +56,7 @@ class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.run_rule(),'completed')
         self.assertEqual(self.store.rule(self.rule_id)['current_item_id'],'new')
         self.assertEqual(self.db.get_item_info('a','new')['ai_prompt'],'Keep instructions')
+        self.assertEqual(product.read(self.db,'a','new')[2].trial_url,data.trial_url)
         self.assertFalse(self.db.get_item_info('a','old')['is_listed'])
         with self.db.lock:
             self.assertEqual(self.db.conn.execute("SELECT reply FROM keywords WHERE cookie_id='a' AND item_id='new'").fetchone()[0],'reply')

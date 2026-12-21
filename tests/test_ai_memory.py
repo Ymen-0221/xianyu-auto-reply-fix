@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from support import IsolatedDatabaseMixin
-from utils import ai_memory as memory
+from utils import ai_memory as memory, ai_product as product
 
 
 class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
@@ -21,7 +21,7 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(ai_reply_engine, 'ai_reply_engine', self.engine))
         self.model = self.enterContext(patch.object(self.engine, '_dispatch_api_call', return_value='模拟回复'))
         with self.db.conn:
-            for table in ['chat_messages','ai_conversations','ai_memory_reset','ai_reply_pauses']:
+            for table in ['ai_product_reviewed','ai_product_knowledge','chat_messages','ai_conversations','ai_memory_reset','ai_reply_pauses']:
                 self.db.conn.execute('DELETE FROM '+table)
         if hasattr(self.db,'_ai_previews'):
             self.db._ai_previews.clear()
@@ -239,3 +239,97 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reopened.get_ai_reply_settings('acc')['memory']['delay'],4)
         finally:
             reopened.close()
+
+
+    def set_product(self, **data):
+        self.db.save_item_info('acc','i',{'title':'示例商品'})
+        return product.save(self.db,1,'acc','i',product.Knowledge(revision=0,**data))
+
+    async def test_approved_cross_chat_facts_and_aggregate_only(self):
+        for chat in ('p','q'):
+            self.add('安卓可以联机吗，隐私文本'+chat,chat=chat,buyer='b'+chat)
+            self.add('专属折扣','手动',None,chat=chat)
+        self.add('安卓安装方法',chat='p')
+        self.add('安装咨询',chat='r',visible=False)
+        self.add('安装教程',chat='s',item='j')
+        self.add('安装说明',chat='t',account='other')
+        self.set_product(answers=[dict(question='有几个关卡？',answer='标准版有十关')])
+        await self.process('可以多人一起玩吗')
+        prompt=self.prompt()
+        for term in ('安卓支持','联机与多人玩法','标准版有十关'):
+            self.assertIn(term,prompt)
+        for term in ('专属折扣','隐私文本','安装与下载'):
+            self.assertNotIn(term,prompt)
+        memory.reset(self.db,'acc','p')
+        await self.process('有几关')
+        self.assertNotIn('联机与多人玩法',self.prompt())
+        self.model.reset_mock()
+        await self.process('有几个关卡!')
+        self.model.assert_not_called()
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'标准版有十关')
+        self.assertEqual(memory.preview(self.db,'acc','c')['source'],'已确认问答')
+
+    async def test_trial_pending_then_configured_and_nudge(self):
+        self.db.save_item_info('acc','i',{'title':'示例商品'})
+        await self.process('可以先试玩一下吗')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],product.NO_LINK)
+        self.assertEqual(len(product.followups(self.db,1)),1)
+        self.set_product(trial_url='https://example.invalid/demo')
+        self.live.send_msg.assert_awaited_once()
+        await self.process('找到了吗？')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'试玩链接：https://example.invalid/demo')
+        self.model.assert_not_called()
+        self.assertEqual(product.followups(self.db,1),[])
+        await self.process('谢谢')
+        self.assertNotIn('example.invalid',self.prompt())
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'模拟回复')
+
+    async def test_trial_cancellation_failed_send_and_reset(self):
+        self.live.send_msg.return_value=False
+        await self.process('有试玩链接吗')
+        self.assertFalse(product.followups(self.db,1))
+        self.live.send_msg.return_value=True
+        await self.process('试玩链接呢')
+        await self.process('发给我')
+        todo=product.followups(self.db,1)
+        self.assertEqual(len(todo),1)
+        self.add('不用发了',item=None)
+        self.assertFalse(product.followups(self.db,1))
+        self.add('有试玩版吗')
+        self.add('稍等，帮你找一下','AI')
+        self.assertTrue(product.followups(self.db,1))
+        self.configure(enabled=False)
+        self.assertFalse(product.followups(self.db,1))
+        self.configure()
+        memory.reset(self.db,'acc','c')
+        self.assertFalse(product.followups(self.db,1))
+
+    async def test_trial_filters_rules_and_knowledge_changes(self):
+        self.set_product(trial_url='https://example.invalid/demo')
+        self.live.get_keyword_reply.return_value='按关键词回复'
+        await self.process('试玩链接')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'按关键词回复')
+        self.live.get_keyword_reply.return_value=None
+        self.live.send_msg.reset_mock()
+        self.live._apply_message_filters.side_effect=[{},dict(matched=True,skip_ai_reply=True)]
+        await self.process('有试玩吗')
+        self.live.send_msg.assert_not_awaited()
+        async def change(**kwargs):
+            if kwargs.get('message_source')=='ai':
+                product.save(self.db,1,'acc','i',product.Knowledge(revision=1))
+            return {}
+        self.live._apply_message_filters.side_effect=change
+        await self.process('试玩地址')
+        self.live.send_msg.assert_not_awaited()
+        self.model.assert_not_called()
+
+    async def test_model_promises_fake_links_and_detail_questions(self):
+        self.set_product(trial_url='https://example.invalid/demo')
+        for reply in ('我去找下试玩链接','等等，这个我需要看一看','试玩地址 https://fake.invalid/'):
+            self.model.return_value=reply
+            await self.process('试玩版和正式版有什么区别？')
+            self.assertEqual(self.live.send_msg.await_args.args[-1],product.NO_INFO)
+        self.assertFalse(product.followups(self.db,1))
+        self.model.return_value='可以在安卓上玩'
+        await self.process('试玩版支持安卓吗')
+        self.assertEqual(self.live.send_msg.await_args.args[-1],'可以在安卓上玩')

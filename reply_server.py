@@ -35,7 +35,7 @@ from utils.access_control import MENUS, GroupInput, MemberInput, authorize
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
-from utils import ai_memory, sku_delivery
+from utils import ai_memory, ai_product, sku_delivery
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -15712,6 +15712,37 @@ def set_ai_manual_pause_config(cid:str,request:AiManualPauseConfigIn,current_use
     cid = _ensure_cookie_access(cid,current_user)
     AIPauseStore(db_manager).set_config(cid,request.enabled,request.minutes)
     return {'success':True}
+
+
+def _product_response(action,*args):
+    try:
+        result=action(db_manager,*args)
+    except ValueError as error:
+        raise HTTPException(400,str(error)) from error
+    return JSONResponse(result,headers={'Cache-Control':'no-store'})
+
+
+@app.get('/api/ai-product/config')
+def ai_product_config(account: str, item: str, current_user=Depends(get_current_user)):
+    return _product_response(ai_product.editor,current_user['user_id'],
+                             _ensure_cookie_access(account,current_user),item.strip())
+
+
+@app.put('/api/ai-product/config')
+def save_ai_product(account: str, item: str, data: ai_product.Knowledge, current_user=Depends(get_current_user)):
+    return _product_response(ai_product.save,current_user['user_id'],
+                             _ensure_cookie_access(account,current_user),item.strip(),data)
+
+
+@app.get('/api/ai-product/followups')
+def ai_trial_followups(current_user=Depends(get_current_user)):
+    return _product_response(ai_product.followups,current_user['user_id'])
+
+
+@app.post('/api/ai-product/finish')
+def finish_ai_trial(account: str, message_id: int, current_user=Depends(get_current_user)):
+    return _product_response(ai_product.finish,current_user['user_id'],
+                             _ensure_cookie_access(account,current_user),message_id)
 
 
 @app.get('/api/chat/ai-memory')

@@ -1191,7 +1191,10 @@
           <i class="bi bi-box-seam me-2"></i>
           商品管理
         </h2>
-        <p class="text-muted mb-0">管理各账号的商品信息</p>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <p class="text-muted mb-0">管理各账号的商品信息</p>
+          <span data-feature="chat"><button data-feature="ai" class="btn btn-sm btn-outline-primary" id="trialQueue"><i class="bi bi-chat-dots me-1"></i>试玩待跟进</button></span>
+        </div>
       </div>
 
       <div class="content-body">
@@ -3300,6 +3303,7 @@
                       <div class="small text-muted mt-1" id="chatHeaderMeta"></div>
                       <div class="small text-warning" id="chatAiPauseState"></div>
                       <button class="btn btn-sm btn-link p-0" type="button" data-feature="ai" onclick="aiMemory.inspect()"><i class="bi bi-chat-left-text me-1"></i>查看 AI 上下文</button>
+                      <span data-feature="items"><button class="btn btn-sm btn-link ms-2 p-0" type="button" data-feature="ai" id="chatKnowledge"><i class="bi bi-journal-text me-1"></i>商品经验</button></span>
                     </div>
                     <div class="d-flex gap-1">
                       <button class="btn btn-sm btn-outline-warning" onclick="setCurrentChatAiPause(false)" title="仅暂停当前商品的AI回复10分钟">暂停AI</button>
@@ -5511,6 +5515,7 @@
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>
   <script src="/static/js/ai-memory.js"></script>
+  <script src="/static/js/ai-product.js"></script>
   <script src="/static/js/sku-delivery.js"></script>
 
   <!-- 默认回复管理模态框 -->
@@ -5743,6 +5748,63 @@
   </div>
   <!-- End SKU delivery editor -->
 
+  <style>
+    #productKnowledge .modal-header .btn-close { filter: invert(1); }
+    #productKnowledge .modal-body { overflow-wrap: anywhere; }
+    #productKnowledge .modal-body button { flex-shrink: 0; }
+    #productKnowledge .modal-footer { gap: .5rem; }
+    #productKnowledge .modal-footer > * { margin: 0; }
+    @media (max-width: 575px) {
+      #knowledgeFeedback:not(:empty) { flex-basis: 100%; }
+      #productKnowledge .modal-body { padding: .9rem; }
+    }
+  </style>
+  <div class="modal fade" id="productKnowledge" tabindex="-1" aria-labelledby="knowledgeHeading" data-bs-backdrop="static" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable modal-fullscreen-sm-down">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="knowledgeHeading">商品经验</h5>
+          <button class="btn-close" type="button" data-bs-dismiss="modal" aria-label="关闭"></button>
+        </div>
+        <div class="modal-body">
+          <div id="knowledgeLoading" role="status"></div>
+          <div id="trialList" hidden></div>
+          <form id="knowledgeForm" hidden>
+            <div class="fw-semibold" id="knowledgeItem"></div>
+            <div class="text-muted small mb-3" id="knowledgeScope"></div>
+            <label for="trialUrl" class="form-label fw-semibold">公开试玩链接</label>
+            <input id="trialUrl" class="form-control" type="url" maxlength="800" pattern="https://.+" placeholder="https://…" autocomplete="off">
+            <div class="form-text">买家明确索取试玩时，AI 直接发出此地址。仅填写可公开分享的固定链接，切勿填写带密码或临时授权的地址。留空时会说明暂无链接。指定商品、关键词和默认回复仍优先于 AI。</div>
+            <div id="trialSuggestion" class="mt-2" hidden></div>
+            <button id="trialPending" type="button" class="btn btn-link p-0 mt-1" hidden></button>
+            <hr>
+            <h6 class="fw-semibold">常见咨询</h6>
+            <div class="d-flex flex-wrap gap-2 mb-2" id="productTopics"></div>
+            <p class="text-muted small" id="topicNote"></p>
+            <div id="answerSuggestions" hidden>
+              <h6 class="fw-semibold">从人工回复中提取的草稿</h6>
+              <p class="text-muted small">核对答案，去掉个人资料和专属报价。加入下方问答并保存后，其他买家的 AI 回复才会使用。</p>
+              <div id="draftList"></div>
+            </div>
+            <hr>
+            <div class="d-flex justify-content-between align-items-center gap-2">
+              <h6 class="fw-semibold mb-0">公开问答 <span id="answerCount" class="text-muted small"></span></h6>
+              <button type="button" id="addAnswer" class="btn btn-sm btn-outline-primary"><i class="bi bi-plus-lg me-1"></i>添加问答</button>
+            </div>
+            <p class="small text-muted my-2">本账号同一商品共用。相同问题直接采用答案，类似问题会交给已配置的模型参考。请勿填写网址、隐私或稍后补发的承诺。</p>
+            <div id="approvedAnswers"></div>
+          </form>
+        </div>
+        <div class="modal-footer">
+          <span class="small me-auto text-break" id="knowledgeFeedback" role="status"></span>
+          <button type="button" class="btn btn-outline-secondary" id="knowledgeBack" hidden>返回待办</button>
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">关闭</button>
+          <button type="submit" class="btn btn-primary" form="knowledgeForm" id="knowledgeSave" hidden>保存并生效</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="modal fade" id="memoryPreview" tabindex="-1" aria-labelledby="memoryPreviewTitle" aria-hidden="true">
     <div class="modal-dialog modal-lg modal-dialog-scrollable">
       <div class="modal-content">
@@ -5751,7 +5813,7 @@
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
         </div>
         <div class="modal-body">
-          <p class="text-muted small">这里显示本会话最近一次模型请求中的对话部分，已遮盖常见敏感信息。预览最多保留 30 分钟，服务重启后清空。</p>
+          <p class="text-muted small">这里显示本会话最近一次 AI 选答时使用的对话和商品经验概况，已遮盖常见敏感信息。预览最多保留 30 分钟，服务重启后清空。</p>
           <div class="border rounded p-3 text-break" style="white-space: pre-wrap" id="memoryContent" aria-live="polite"></div>
         </div>
         <div class="modal-footer">
@@ -5847,7 +5909,7 @@
                       <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-separate_items" class="form-check-input" checked><label class="form-check-label" for="memory-separate_items">按商品隔离</label></div></div>
                       <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-manual" class="form-check-input" checked><label class="form-check-label" for="memory-manual">包含人工回复</label></div></div>
                       <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-rules" class="form-check-input" checked><label class="form-check-label" for="memory-rules">包含关键词和默认等回复</label></div></div>
-                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-summary" class="form-check-input" checked><label class="form-check-label" for="memory-summary">提取早期对话要点</label></div></div>
+                      <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-summary" class="form-check-input" checked><label class="form-check-label" for="memory-summary">提取早期要点与商品咨询主题</label></div></div>
                       <div class="col-sm-6"><div class="form-check"><input type="checkbox" id="memory-remote" class="form-check-input"><label class="form-check-label" for="memory-remote">本地记录不足时从闲鱼补查</label></div></div>
                     </div>
                     <small id="memory-remote-info" class="form-text" hidden>补查需要在线客服权限，并同时包含人工和规则回复。</small>
@@ -5995,7 +6057,7 @@
                     </div>
                     <small class="form-text text-muted d-block mb-2">当买家询问产品功能、使用方法、技术细节时的回复策略</small>
                     <textarea class="form-control ai-prompt-textarea" id="promptTech" rows="3"
-                              placeholder="【技术/产品问题】&#10;基于商品信息回答，不要自行发挥。&#10;如果问题超出商品信息范围，回复：&quot;等等，这个我需要看一看&quot;"></textarea>
+                              placeholder="【技术/产品问题】&#10;基于商品信息回答，不要自行发挥。&#10;资料不够就指出缺少的信息，不承诺稍后补发或查询。"></textarea>
                   </div>
 
                   <div class="ai-prompt-card ai-prompt-card-wide">
@@ -6005,7 +6067,7 @@
                     </div>
                     <small class="form-text text-muted d-block mb-2">物流、售后、商品介绍等其他咨询的回复策略</small>
                     <textarea class="form-control ai-prompt-textarea" id="promptDefault" rows="3"
-                              placeholder="【一般咨询】&#10;基于商品信息回答物流、售后等问题。&#10;如果问题超出商品信息范围，回复：&quot;等等，这个我需要看一看&quot;&#10;如果客户明确询问退款，回复：&quot;虚拟产品，一旦发出是不可以退款的&quot;"></textarea>
+                              placeholder="【一般咨询】&#10;基于商品信息回答物流、售后等问题。&#10;资料不够就指出缺少的信息，不承诺稍后补发或查询。&#10;如果客户明确询问退款，回复：&quot;虚拟产品，一旦发出是不可以退款的&quot;"></textarea>
                   </div>
                 </div>
               </div>

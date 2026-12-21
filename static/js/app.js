@@ -13768,6 +13768,7 @@ function displayCurrentPageItems() {
                 <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiQuantityDelivery}" onclick="toggleItemMultiQuantityDelivery(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
                     <i class="bi ${isMultiQuantityDelivery ? 'bi-box-arrow-down' : 'bi-box-arrow-up'}"></i>
                 </button>
+                ${window.aiProduct?.allowed() ? `<button class="btn btn-sm btn-outline-primary text-nowrap" data-product-account="${escapeHtml(item.cookie_id)}" data-product-item="${escapeHtml(item.item_id)}" title="商品经验"><i class="bi bi-journal-text me-1"></i>商品经验</button>` : ''}
                 ${window.skuDeliveryUI?.allowed() ? `<button class="btn btn-sm btn-outline-primary" data-sku-account="${escapeHtml(item.cookie_id)}" data-sku-item="${escapeHtml(item.item_id)}" title="SKU 发货" aria-label="SKU 发货"><i class="bi bi-diagram-3"></i></button>` : ''}
                 <button class="btn btn-sm btn-outline-info" data-relist-account="${escapeHtml(item.cookie_id)}" data-relist-item="${escapeHtml(item.item_id)}" title="自动续售">
                     <i class="bi bi-arrow-repeat"></i>
@@ -23657,6 +23658,7 @@ async function toggleChatAccountConnection(cookieId, disconnect = false) {
 }
 
 async function selectChatAccount(cookieId) {
+    window.aiProduct?.clearPrefill();
     if (chatUserInfoHydrationTimer) {
         clearTimeout(chatUserInfoHydrationTimer);
         chatUserInfoHydrationTimer = null;
@@ -23868,6 +23870,7 @@ function filterChatSessions() {
 }
 
 async function selectChatSession(session) {
+    window.aiProduct?.clearPrefill();
     session = { ...session, content: normalizeChatSessionPreview(session?.content, session?.content_type) };
     chatCurrentChatId = session.chat_id;
     chatCurrentToUserId = session.buyer_id || session.sender_id || '';

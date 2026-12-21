@@ -81,7 +81,9 @@ const aiMemory = (() => {
             const {context} = await res.json();
             if (!active()) return;
             box.textContent = context ? [
-                '模型请求时间  ' + new Date(context.time * 1000).toLocaleString(),
+                '选答时间  ' + new Date(context.time * 1000).toLocaleString(),
+                '答复来源  ' + (context.source || '模型生成') + ' · 公开问答 ' + (context.answer_count || 0) + ' 条',
+                '同商品常见咨询  ' + (context.topics?.join('、') || '无'),
                 '早期摘录\n' + (context.summary.join('\n') || '无'),
                 '近期对话\n' + (context.history.join('\n') || '无'),
                 '本轮买家消息\n' + context.current
