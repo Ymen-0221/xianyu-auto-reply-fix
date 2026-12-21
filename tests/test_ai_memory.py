@@ -340,7 +340,9 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.add('联机只要129元','AI')
         for text,answer in [('联机多少钱','单机+联机 359 元。'),
                             ('129是联机价格嘛','129 元对应单机，单机+联机是 359 元。'),
+                            ('你确定吗','129 元对应单机，单机+联机是 359 元。'),
                             ('那单机呢','单机 129 元。'),
+                            ('单机加联机多少钱','单机+联机 359 元。'),
                             ('129能拍联机版吗','129 元对应单机，单机+联机是 359 元。')]:
             await self.process(text)
             self.assertEqual(self.live.send_msg.await_args.args[-1],answer)

@@ -130,6 +130,9 @@ CHECK = re.compile(r'是|对[吗吧不]|哪[款个种]|包含|包括|带|含|能
 SHORT = re.compile(r'(?:那|这个|那个|这款|那款|这|要|我要|想要|就|只要|单|带|含|加|的|版|款|多少|呢|啊|吗|嘛|么|吧|呀|钱|啥价|什么价|[?？。，,！!~～])*')
 
 
+CONFIRM = re.compile(r'(?:你|真的|是|没)?(?:确定|确认|没错|对|真的|这个价|多少来着)(?:是|吗|嘛|吧|么|啊|呢|的|[?！!。])*')
+
+
 def matches(rows,text):
     """Longest explicit name first. A shared component must never pick the first SKU."""
     full = {}
@@ -138,6 +141,8 @@ def matches(rows,text):
         for word in (row.name,row.alias):
             if word:
                 full.setdefault(key(word),set()).add(row)
+        if '+' in key(row.name):
+            full.setdefault(key(row.name).replace('+','加'),set()).add(row)
         for part in re.split(r'[+/＋]',row.name):
             if len(key(part))>=2:
                 parts.setdefault(key(part),set()).add(row)
@@ -187,15 +192,18 @@ def quote(rows, current, context):
     hits,rest = matches(rows,text)
     question = price_question(text,hits,rest,rows)
     # Inherit only the same buyer's recent choice, never the model's previous price.
-    confirm = re.fullmatch(r'(?:你|真的|是|没)?(?:确定|确认|没错|对|真的|这个价|多少来着)(?:是|吗|嘛|吧|么|啊|呢|的|[?！!。])*',text)
+    confirm = CONFIRM.fullmatch(text)
     followup = bool(confirm or (hits and len(rest)<=40 and SHORT.fullmatch(rest)))
     if question or followup:
-        for turn in reversed(context[-5:]):
+        for turn in reversed(context[-8:]):
             if turn['content'].startswith('【其他商品'):
                 break
             if turn['role']!='user':
                 continue
             previous = key(turn['content'])
+            # Short confirmations and acknowledgements do not change the subject.
+            if CONFIRM.fullmatch(previous) or re.fullmatch(r'(?:好[的吧]?|哦+|嗯+|知道了|明白了)[。!]*',previous):
+                continue
             earlier,left = matches(rows,previous)
             if not hits and len(earlier)==1 and not re.search('哪款|哪个|分别|所有|各自|都多少',text):
                 hits = earlier

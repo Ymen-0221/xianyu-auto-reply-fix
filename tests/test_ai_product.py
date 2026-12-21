@@ -200,6 +200,9 @@ class ProductTests(IsolatedDatabaseMixin,unittest.TestCase):
         history=[dict(role='user',content='129是管理价吗'),dict(role='assistant',content='对的')]
         self.assertEqual(price.quote(rows,'你确定吗？',history),'129 元对应基础，基础+管理是 359 元。')
         self.assertEqual(price.quote(rows,'129吗',history),'129 元对应基础，基础+管理是 359 元。')
+        history.extend([dict(role='user',content='你确定吗'),dict(role='assistant',content='是的')])
+        self.assertEqual(price.quote(rows,'那基础呢',history),'基础 129 元。')
+        self.assertEqual(price.quote(rows,'基础加管理多少钱',[]),'基础+管理 359 元。')
         rows.append(price.Variant('增强+管理','499'))
         self.assertEqual(price.quote(rows,'管理多少钱',[]),'基础+管理 359 元，增强+管理 499 元。')
         self.assertEqual(price.quote(rows,'基础多少钱',[]),'基础 129 元。')
