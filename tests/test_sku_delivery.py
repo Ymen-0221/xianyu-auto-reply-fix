@@ -305,7 +305,13 @@ class SkuDeliveryTests(IsolatedDatabaseMixin,unittest.TestCase):
                 page.set_viewport_size({'width':width,'height':870})
                 self.assertTrue(page.locator('#skuDelivery .modal-body').evaluate(
                     'e=>e.scrollWidth<=e.clientWidth+1 && Array.from(e.querySelectorAll("select")).every(s=>s.getBoundingClientRect().right<=innerWidth)'))
-                page.wait_for_timeout(150)
+                # Wait for responsive button transitions before measuring the final layout.
+                page.locator('#skuDelivery .modal-footer').evaluate("""async footer => {
+                    await new Promise(requestAnimationFrame);
+                    await Promise.allSettled(footer.getAnimations({subtree:true})
+                        .filter(animation => animation instanceof CSSTransition)
+                        .map(animation => animation.finished));
+                }""")
                 self.assertTrue(page.evaluate('''() => {
                     const save = document.querySelector('#skuSave');
                     const close = document.querySelector('#skuDelivery .modal-footer [data-bs-dismiss]');
