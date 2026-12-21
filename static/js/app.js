@@ -18829,7 +18829,7 @@ function createOrderRow(order) {
                     <button class="btn btn-outline-info btn-sm order-action-btn" data-order-action="refresh" data-order-id="${orderId}" title="刷新状态">
                         <i class="bi bi-arrow-repeat"></i>
                     </button>
-                    <button class="btn btn-outline-primary btn-sm order-action-btn" data-order-action="detail" data-order-id="${orderId}" title="查看详情">
+                    <button class="btn btn-outline-primary btn-sm order-action-btn" data-order-action="detail" data-order-id="${orderId}" title="订单详情与收货信息">
                         <i class="bi bi-eye"></i>
                     </button>
                     <button class="btn btn-outline-danger btn-sm order-action-btn" data-order-action="delete" data-order-id="${orderId}" title="删除">
@@ -19632,7 +19632,7 @@ async function showOrderDetail(orderId) {
                                         <tr><td>买家ID</td><td>${safeBuyerId}</td></tr>
                                         <tr><td>买家昵称</td><td>${safeBuyerNick}</td></tr>
                                         <tr><td>Cookie账号</td><td>${safeCookieId}</td></tr>
-                                        <tr><td>订单状态</td><td><span class="badge ${getOrderStatusClass(order.order_status)}">${safeStatusText}</span></td></tr>
+                                        <tr><td>订单状态</td><td><span data-order-status class="badge ${getOrderStatusClass(order.order_status)}">${safeStatusText}</span></td></tr>
                                         ${safePendingConfirmError ? `<tr><td>补确认状态</td><td><span class="badge bg-warning-subtle text-warning-emphasis">待补确认${pendingConfirmUnits ? ` × ${pendingConfirmUnits}` : ''}</span><div class="small text-warning mt-1">${safePendingConfirmError}</div></td></tr>` : ''}
                                     </table>
                                 </div>
@@ -19648,6 +19648,7 @@ async function showOrderDetail(orderId) {
                                     </table>
                                 </div>
                             </div>
+                            <section data-order-shipping class="my-3 border-top pt-3" aria-label="收货信息"></section>
                             <div class="row mt-3">
                                 <div class="col-12">
                                     <h6>时间信息</h6>
@@ -19694,10 +19695,13 @@ async function showOrderDetail(orderId) {
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('orderDetailModal'));
         modal.show();
+        window.mountOrderShipping(document.getElementById('orderDetailModal'), orderId);
 
         // 异步加载商品详情
-        if (order.item_id) {
+        if (order.item_id && window.hasFeature?.('items') !== false) {
             loadItemDetailForOrder(order.item_id, order.cookie_id);
+        } else {
+            document.getElementById('itemDetailContent').textContent = order.item_id ? '未开通商品管理权限' : '暂无关联商品';
         }
 
     } catch (error) {

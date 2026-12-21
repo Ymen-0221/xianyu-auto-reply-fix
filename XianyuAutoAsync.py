@@ -4834,7 +4834,7 @@ class XianyuLive:
             source='recent_order_watchdog',
         )
 
-        return db_manager.insert_or_update_order(
+        saved = db_manager.insert_or_update_order(
             order_id=order_id,
             item_id=str(candidate.get('item_id') or '').strip() or None,
             buyer_id=str(candidate.get('buyer_id') or '').strip() or None,
@@ -4847,6 +4847,13 @@ class XianyuLive:
             platform_paid_at=str(candidate.get('platform_paid_at') or '').strip() or None,
             platform_completed_at=str(candidate.get('platform_completed_at') or '').strip() or None,
         )
+
+        recipient = candidate.pop('_recipient', None)
+        if saved and recipient:
+            from utils import order_shipping
+            order_shipping.capture(db_manager, getattr(self, 'user_id', None), self.cookie_id, order_id,
+                                   recipient, only_if_empty=True)
+        return saved
 
     @asynccontextmanager
     async def _acquire_order_lock(self, lock_key: str, timeout: float = 45.0):
@@ -5226,6 +5233,10 @@ class XianyuLive:
                         )
                         recovered_count += 1
 
+                if existing_order and candidate.get('_recipient'):
+                    from utils import order_shipping
+                    order_shipping.capture(db_manager, getattr(self, 'user_id', None), self.cookie_id, order_id,
+                                           candidate.pop('_recipient'), only_if_empty=True)
                 if should_refresh_detail:
                     await self.fetch_order_detail_info(
                         order_id=order_id,
@@ -12184,6 +12195,8 @@ class XianyuLive:
                     logger.info(f"【{self.cookie_id}】🖥️ 启用有头模式进行调试")
 
                 # 异步获取订单详情（使用当前账号的cookie）
+                from utils import order_shipping
+                shipping_owner = order_shipping.owner_for(db_manager, self.cookie_id, getattr(self, 'user_id', None))
                 result = await fetch_order_detail_simple(
                     order_id,
                     cookie_string,
@@ -12193,6 +12206,9 @@ class XianyuLive:
                 )
 
                 if result:
+                    recipient = result.pop('_recipient', None)
+                    if str(result.get('order_id') or order_id) != str(order_id) or result.get('from_cache'):
+                        recipient = None
                     retry_task = self.order_detail_retry_tasks.get(order_id)
                     current_task = asyncio.current_task()
                     if retry_task and retry_task is not current_task and not retry_task.done():
@@ -12442,6 +12458,8 @@ class XianyuLive:
                                 platform_completed_at=platform_completed_at
                             )
                             
+                            if success and recipient:
+                                order_shipping.capture(db_manager, shipping_owner, self.cookie_id, str(order_id), recipient)
                             # 使用订单状态处理器设置状态
                             logger.info(f"【{self.cookie_id}】检查订单状态处理器调用条件: success={success}, handler_exists={self.order_status_handler is not None}")
                             if success and self.order_status_handler:

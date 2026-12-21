@@ -1727,7 +1727,7 @@
                 <div class="form-check form-switch mb-2">
                   <input class="form-check-input" type="checkbox" id="orderHistorySyncFetchDetails" checked>
                   <label class="form-check-label" for="orderHistorySyncFetchDetails">同步订单详情</label>
-                  <div class="text-muted small">开启后会补抓规格、金额和平台时间；关闭则只写入列表基础信息。</div>
+                  <div class="text-muted small">开启后会补抓规格、金额、平台时间和可见的收货信息。关闭后只保存列表基础信息。</div>
                 </div>
               </div>
             </div>
@@ -5590,6 +5590,7 @@
   <script src="/static/js/ai-memory.js"></script>
   <script src="/static/js/ai-product.js"></script>
   <script src="/static/js/sku-delivery.js"></script>
+  <script src="/static/js/order-shipping.js"></script>
 
   <!-- 默认回复管理模态框 -->
   <div class="modal fade" id="defaultReplyModal" tabindex="-1" aria-labelledby="defaultReplyModalLabel" aria-hidden="true">

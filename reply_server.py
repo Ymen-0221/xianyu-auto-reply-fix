@@ -35,7 +35,7 @@ from utils.access_control import MENUS, GroupInput, MemberInput, authorize
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
-from utils import ai_memory, ai_product, sku_delivery
+from utils import ai_memory, ai_product, sku_delivery, order_shipping
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -14391,15 +14391,16 @@ def _save_history_order_candidate(cookie_id: str, candidate: Dict[str, Any]) -> 
     )
 
 
-def _save_history_order_detail_result(cookie_id: str, candidate: Dict[str, Any], result: Dict[str, Any]) -> bool:
-    order_id = _normalize_history_optional_text(result.get('order_id')) or _normalize_history_optional_text(candidate.get('order_id'))
-    if not order_id:
+def _save_history_order_detail_result(cookie_id: str, candidate: Dict[str, Any], result: Dict[str, Any], owner=None) -> bool:
+    recipient = result.pop('_recipient', None)
+    order_id = _normalize_history_optional_text(candidate.get('order_id'))
+    if not order_id or str(result.get('order_id') or order_id) != order_id:
         return False
 
     raw_status = _normalize_history_optional_text(result.get('order_status'))
     normalized_status = normalize_order_status_value(raw_status) if raw_status and raw_status.lower() != 'unknown' else None
 
-    return db_manager.insert_or_update_order(
+    saved = db_manager.insert_or_update_order(
         order_id=order_id,
         item_id=_normalize_history_optional_text(result.get('item_id')) or _normalize_history_optional_text(candidate.get('item_id')),
         buyer_id=_normalize_history_optional_text(candidate.get('buyer_id')),
@@ -14417,6 +14418,9 @@ def _save_history_order_detail_result(cookie_id: str, candidate: Dict[str, Any],
         platform_paid_at=_normalize_history_optional_text(result.get('platform_paid_at')) or _normalize_history_optional_text(candidate.get('platform_paid_at')),
         platform_completed_at=_normalize_history_optional_text(result.get('platform_completed_at')) or _normalize_history_optional_text(candidate.get('platform_completed_at')),
     )
+    if saved and not result.get('from_cache'):
+        order_shipping.capture(db_manager, owner, cookie_id, order_id, recipient)
+    return saved
 
 
 async def _run_order_history_sync_job(job_id: str) -> None:
@@ -14544,6 +14548,8 @@ async def _run_order_history_sync_job(job_id: str) -> None:
                     if not order_id:
                         continue
 
+                    if not db_manager.access.for_cookie(cookie_id, 'orders', expected_owner=current_user_id):
+                        raise ValueError('订单权限或账号归属已变化，已停止同步')
                     job['current_order_id'] = order_id
                     job['orders_processed'] += 1
                     job['message'] = f'正在同步账号 {cookie_id} 的订单 {order_id}'
@@ -14571,7 +14577,7 @@ async def _run_order_history_sync_job(job_id: str) -> None:
                             else:
                                 detail_result = await history_fetcher.fetch_order_detail(order_id, force_refresh=True)
                                 if detail_result:
-                                    detail_saved = _save_history_order_detail_result(cookie_id, candidate, detail_result)
+                                    detail_saved = _save_history_order_detail_result(cookie_id, candidate, detail_result, current_user_id)
                         except Exception as sync_exc:
                             logger.warning(f"历史订单详情同步失败: cookie_id={cookie_id}, order_id={order_id}, error={sync_exc}")
                             _append_order_history_sync_warning(job, f'订单 {order_id} 详情刷新失败: {sync_exc}')
@@ -14583,6 +14589,9 @@ async def _run_order_history_sync_job(job_id: str) -> None:
                             _append_order_history_sync_warning(job, f'订单 {order_id} 基础信息写库失败')
 
                     if detail_saved:
+                        if fetch_details:
+                            order_shipping.capture(db_manager, current_user_id, cookie_id, order_id,
+                                                   candidate.get('_recipient'), only_if_empty=True)
                         job['orders_saved'] += 1
                     else:
                         job['orders_skipped'] += 1
@@ -14817,6 +14826,25 @@ async def recover_order_by_id(request: OrderRecoverRequest, current_user: Dict[s
         log_with_user('error', f"按订单ID补抓失败: {exc}", current_user)
         logger.error(f"按订单ID补抓异常堆栈: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=f"按订单ID补抓失败: {exc}")
+
+
+@app.get('/api/orders/{order_id}/shipping')
+def get_order_shipping(order_id: str, reveal: bool = False, current_user=Depends(get_current_user)):
+    data = order_shipping.view(db_manager, current_user['user_id'], order_id, reveal)
+    return JSONResponse(data, headers={'Cache-Control': 'private, no-store'})
+
+
+@app.put('/api/orders/{order_id}/shipping')
+async def set_order_shipping(order_id: str, request: Request, current_user=Depends(get_current_user)):
+    # 控制错误内容，不在校验异常中回显提交的个人信息。
+    try:
+        if len(await request.body()) > 8192:
+            raise HTTPException(413, '收货信息过长')
+        payload = await request.json()
+    except (ValueError, RecursionError):
+        raise HTTPException(400, '请求格式错误') from None
+    data = order_shipping.change(db_manager, current_user['user_id'], order_id, payload)
+    return JSONResponse(data, headers={'Cache-Control': 'private, no-store'})
 
 
 @app.get('/api/orders')

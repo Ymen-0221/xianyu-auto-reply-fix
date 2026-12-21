@@ -15,6 +15,7 @@ import json
 from threading import Lock
 from collections import defaultdict
 from utils.time_utils import parse_local_datetime_text_to_db_utc
+from utils import order_recipient
 
 # 修复Docker环境中的asyncio事件循环策略问题
 if sys.platform.startswith('linux') or os.getenv('DOCKER_ENV'):
@@ -94,6 +95,8 @@ class OrderDetailFetcher:
         self._captured_sku_candidates: List[Dict[str, Any]] = []
         self._captured_quantity_candidates: List[Dict[str, Any]] = []
         self._captured_order_status = 'unknown'
+        self._recipient = {}
+        self._matched_detail = False
         self._pending_response_tasks = set()
         self._response_handler = None
 
@@ -486,6 +489,18 @@ class OrderDetailFetcher:
                         'from_cache': False  # 标记数据来源
                     }
 
+                    # 仅供入库端消费，避免把收货字段放入通用订单字典、日志或通知。
+                    await self._wait_for_response_capture_tasks(timeout=0.5)
+                    try:
+                        recipient = self._recipient
+                        if recipient == {}:
+                            recipient = order_recipient.from_page(
+                                self.page.url, await self.page.inner_text('body', timeout=1200),
+                                str(order_id), self._matched_detail)
+                        if recipient:
+                            result['_recipient'] = recipient
+                    except Exception:
+                        logger.debug("当前订单未能读取收货信息")
                     logger.info(f"订单详情获取成功: {order_id}")
                     if sku_info:
                         logger.info(f"规格信息 - 名称: {result['spec_name']}, 值: {result['spec_value']}")
@@ -494,6 +509,8 @@ class OrderDetailFetcher:
                 finally:
                     await self._wait_for_response_capture_tasks(timeout=0.5)
                     self._clear_response_capture_handler()
+                    self._active_order_id = ''
+                    self._recipient = {}
 
             except Exception as e:
                 logger.error(f"获取订单详情失败: {e}")
@@ -512,8 +529,10 @@ class OrderDetailFetcher:
             对于双规格，会额外包含 spec_name_2 和 spec_value_2
         """
         try:
+            if sku_content and re.search(r'(收货人|收件人|收货信息|收件信息|地址|联系电话|联系方式|手机号|电话)\s*[:：]', sku_content):
+                return {}
             if not sku_content or ':' not in sku_content:
-                logger.warning(f"SKU内容格式无效或不包含冒号: {sku_content}")
+                logger.warning("SKU内容格式无效或不包含冒号")
                 return {}
 
             # 检查是否包含双规格（通过分号分隔，且分号后有冒号）
@@ -630,6 +649,8 @@ class OrderDetailFetcher:
         self._captured_sku_candidates = []
         self._captured_quantity_candidates = []
         self._captured_order_status = 'unknown'
+        self._recipient = {}
+        self._matched_detail = False
         self._pending_response_tasks = set()
 
     def _clear_response_capture_handler(self) -> None:
@@ -817,6 +838,8 @@ class OrderDetailFetcher:
         """从订单详情接口结构化响应中独立提取购买数量（无规格商品同样生效）。"""
         if payload is None or depth > 8:
             return []
+        if order_recipient.is_recipient_block(payload):
+            return []
 
         rel_path_lower = re.sub(r'^response\[[^\]]*\]', '', str(path or '')).lower()
         ignored_path_tokens = (
@@ -889,6 +912,8 @@ class OrderDetailFetcher:
                             break
 
             for key, value in payload.items():
+                if order_recipient.is_recipient_field(key):
+                    continue
                 key_text = str(key)
                 key_lower = re.sub(r'[^0-9A-Za-z_]', '', key_text).lower()
                 key_path = f'{path}.{key_text}'
@@ -1054,6 +1079,8 @@ class OrderDetailFetcher:
     def _extract_sku_candidates_from_payload(self, payload: Any, path: str = 'root', depth: int = 0) -> List[Dict[str, Any]]:
         if payload is None or depth > 8:
             return []
+        if order_recipient.is_recipient_block(payload):
+            return []
 
         candidates: List[Dict[str, Any]] = []
 
@@ -1129,6 +1156,8 @@ class OrderDetailFetcher:
                 )
 
             for key, value in payload.items():
+                if order_recipient.is_recipient_field(key):
+                    continue
                 key_text = str(key)
                 normalized_key = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff]', '', key_text).lower()
                 key_path = f"{path}.{key_text}"
@@ -1296,6 +1325,8 @@ class OrderDetailFetcher:
     ) -> List[Dict[str, Any]]:
         if payload is None or depth > 6:
             return []
+        if order_recipient.is_recipient_block(payload):
+            return []
 
         candidates: List[Dict[str, Any]] = []
 
@@ -1331,6 +1362,8 @@ class OrderDetailFetcher:
                 )
 
             for key, value in payload.items():
+                if order_recipient.is_recipient_field(key):
+                    continue
                 key_text = str(key)
                 key_path = f"{path}.{key_text}"
                 normalized_key = re.sub(r'[^0-9A-Za-z\u4e00-\u9fff]', '', key_text).lower()
@@ -1451,6 +1484,17 @@ class OrderDetailFetcher:
                 return
 
             if str(order_id) == self._active_order_id:
+                if order_recipient.detail_matches(url, payload, str(order_id)):
+                    self._matched_detail = True
+                    try:
+                        recipient = order_recipient.from_data(payload['data'], str(order_id))
+                    except Exception:
+                        recipient = None
+                        logger.debug("未能识别收货组件，继续读取订单")
+                    if recipient is None or (recipient and self._recipient and self._recipient != recipient):
+                        self._recipient = None  # 冲突时不采用任何收货信息
+                    elif recipient and self._recipient is not None:
+                        self._recipient = recipient
                 captured_status = self._extract_order_status_from_response(payload, order_id)
                 if captured_status != 'unknown':
                     self._captured_order_status = captured_status
@@ -1460,14 +1504,14 @@ class OrderDetailFetcher:
             for candidate in response_candidates:
                 candidate_copy = dict(candidate)
                 candidate_copy['source'] = f"structured_response::{candidate['source']}"
-                candidate_copy['response_url'] = url
+                candidate_copy['response_url'] = url.split('?')[0]
                 self._captured_amount_candidates.append(candidate_copy)
 
             if response_candidates:
                 best_candidate = max(response_candidates, key=lambda item: item.get('score', 0))
                 logger.info(
                     f"捕获订单金额候选: order_id={order_id}, amount={best_candidate.get('amount')}, "
-                    f"score={best_candidate.get('score')}, source={best_candidate.get('source')}, url={url}"
+                    f"score={best_candidate.get('score')}, source={best_candidate.get('source')}"
                 )
 
             sku_candidates = self._extract_sku_candidates_from_payload(payload, path=f"response[{url.split('?')[0]}]")
@@ -2319,7 +2363,7 @@ class OrderDetailFetcher:
         spec_candidate_keys = set()
         ignore_tokens = [
             'http://', 'https://', 'fleamarket://', '订单', '买家', '卖家', '地址',
-            '手机', '电话', '时间', '发货', '付款', '交易', '退款', '去发货', '修改价格',
+            '手机', '电话', '收件人', '收货人', '联系方式', '时间', '发货', '付款', '交易', '退款', '去发货', '修改价格',
             '等待你发货', '等待买家', '已发货', '待收货', '待发货',
             '统一社会信用代码', '许可证', '备案', '经营', '广播电视节目',
             '营业性演出', '集邮市场', '增值电信', 'app备案号'
@@ -2686,7 +2730,6 @@ class OrderDetailFetcher:
                 if content:
                     content = content.strip()
                     all_contents.append(content)
-                    logger.info(f"元素 {i+1} 原始内容: {content}")
 
             # 分类：规格 vs 数量
             specs = []
@@ -2732,7 +2775,6 @@ class OrderDetailFetcher:
 
             # 解析数量
             if quantity_content:
-                logger.info(f"数量原始内容: {quantity_content}")
 
                 if ':' in quantity_content:
                     quantity_value = quantity_content.split(':', 1)[1].strip()

@@ -1222,6 +1222,8 @@ Cookie数量: {cookie_count}
             ai_product.initialize(cursor)
             from utils import sku_delivery
             sku_delivery.initialize(cursor)
+            from utils import order_shipping
+            order_shipping.initialize(cursor)
 
             # 迁移notification_templates表以支持新的模板类型
             self._migrate_notification_templates(cursor)
@@ -4534,6 +4536,11 @@ Cookie数量: {cookie_count}
 
                 # 开始事务
                 self._execute_sql(cursor, "BEGIN TRANSACTION")
+                # 备份文件不包含订单和收货信息。重建账号时只保留本库同归属的加密记录。
+                retained_shipping = cursor.execute(
+                    """SELECT s.* FROM order_shipping s JOIN cookies c ON s.account=c.id AND s.owner=c.user_id
+                       JOIN orders o ON o.order_id=s.order_id AND o.cookie_id=c.id
+                       WHERE ? IS NULL OR s.owner=?""", (user_id, user_id)).fetchall()
 
                 if user_id is not None:
                     # 用户备份不含卡券，不允许通过导入文件指定卡券 ID。
@@ -4603,6 +4610,10 @@ Cookie数量: {cookie_count}
                         SELECT 1 FROM sku_delivery s WHERE s.owner=? AND s.account=item_info.cookie_id
                         AND s.item=item_info.item_id AND s.active=1)''', (user_id,))
 
+                cursor.executemany("""INSERT OR IGNORE INTO order_shipping
+                    SELECT c.user_id,c.id,o.order_id,?,? FROM orders o JOIN cookies c ON c.id=o.cookie_id
+                    WHERE c.user_id=? AND c.id=? AND o.order_id=?""",
+                    ((rev, encrypted, uid, account, oid) for uid, account, oid, rev, encrypted in retained_shipping))
                 # 提交事务
                 self.conn.commit()
                 logger.info("导入备份成功")
@@ -8501,8 +8512,11 @@ Cookie数量: {cookie_count}
                         return False
 
                 # 检查订单是否已存在
-                cursor.execute("SELECT order_id, buyer_nick FROM orders WHERE order_id = ?", (order_id,))
+                cursor.execute("SELECT order_id, buyer_nick, cookie_id FROM orders WHERE order_id = ?", (order_id,))
                 existing = cursor.fetchone()
+                if existing and existing[2] and cookie_id is not None and cookie_id != existing[2]:
+                    logger.warning("订单所属账号不一致，跳过写入")
+                    return False
                 existing_buyer_nick = existing[1] if existing else None
                 resolved_buyer_nick = self._resolve_order_buyer_nick_for_write(order_id, buyer_nick, existing_buyer_nick)
 

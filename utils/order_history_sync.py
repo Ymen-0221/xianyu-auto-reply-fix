@@ -337,9 +337,8 @@ class OrderHistoryPageFetcher:
             try:
                 res_json = await response.json(content_type=None)
             except Exception as exc:
-                response_text = await response.text()
                 raise RuntimeError(
-                    f'【{self.cookie_id_for_log}】历史订单列表返回非 JSON: status={response.status}, body={response_text[:300]}'
+                    f'【{self.cookie_id_for_log}】历史订单列表返回非 JSON: status={response.status}'
                 ) from exc
 
             cookies_updated = await self._apply_response_cookie_updates(response.headers)
@@ -352,12 +351,13 @@ class OrderHistoryPageFetcher:
             logger.warning(f"【{self.cookie_id_for_log}】历史订单列表鉴权失败，Cookie 更新后重试第 {page_number} 页")
             return await self._request_order_page(page_number, allow_retry=False)
 
-        raise classify_order_history_api_error(ret_value or res_json, self.cookie_id_for_log)
+        raise classify_order_history_api_error(ret_value or ['未返回状态码'], self.cookie_id_for_log)
 
     def _normalize_order_candidate(self, raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not isinstance(raw, dict):
             return None
 
+        from utils.order_recipient import from_data
         common_data = raw.get('commonData') if isinstance(raw.get('commonData'), dict) else {}
         buyer_info = raw.get('buyerInfoVO') if isinstance(raw.get('buyerInfoVO'), dict) else {}
         price_info = raw.get('priceVO') if isinstance(raw.get('priceVO'), dict) else {}
@@ -366,6 +366,11 @@ class OrderHistoryPageFetcher:
         if not order_id:
             return None
 
+        try:
+            recipient = from_data(raw, order_id)
+        except Exception:
+            recipient = None
+            logger.debug('未能识别收货组件，继续同步订单')
         return {
             'order_id': order_id,
             'item_id': str(common_data.get('itemId') or '').strip() or None,
@@ -381,7 +386,7 @@ class OrderHistoryPageFetcher:
             'platform_created_at': parse_local_datetime_text_to_db_utc(common_data.get('createTime')),
             'platform_paid_at': parse_local_datetime_text_to_db_utc(common_data.get('paySuccessTime')),
             'platform_completed_at': parse_local_datetime_text_to_db_utc(common_data.get('finishTime')),
-            'raw_source': raw,
+            '_recipient': recipient,
         }
 
     async def open(self) -> bool:
