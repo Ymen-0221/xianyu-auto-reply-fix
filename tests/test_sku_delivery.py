@@ -264,7 +264,7 @@ class SkuDeliveryTests(IsolatedDatabaseMixin,unittest.TestCase):
                 static=self.root/'static'
                 html=inject_admin_asset_versions((static/'index.html').read_text(encoding='utf8'),static)
                 return r.fulfill(content_type='text/html',body=html)
-            if p.startswith('/static/') or p in ('/verify','/registration-status','/api/login-captcha-enabled') or p.startswith('/api/sku-delivery/'):
+            if p.startswith('/static/') or p in ('/verify','/registration-status','/api/login-captcha-enabled') or p.startswith(('/api/sku-delivery/', '/delivery-rules', '/cards')):
                 resp=self.client.request(req.method,p+('?' +url.query if url.query else ''),
                     headers={'Authorization':req.headers.get('authorization',''),'Content-Type':'application/json'},content=req.post_data)
                 if p.startswith('/api/sku-delivery/') and resp.status_code>=400:
@@ -287,6 +287,35 @@ class SkuDeliveryTests(IsolatedDatabaseMixin,unittest.TestCase):
             page.goto('http://demo.test/admin',wait_until='domcontentloaded')
             page.wait_for_function('window.skuDeliveryUI && window.skuDeliveryUI.allowed()')
             page.evaluate("showToast=()=>{}; showSection('auto-delivery')")
+            page.evaluate("showAddDeliveryRuleModal()")
+            page.wait_for_selector('#ruleTriggerMode')
+            self.assertEqual(page.input_value('#ruleTriggerMode'),'auto')
+            page.select_option('#ruleTriggerMode','after_receipt')
+            self.assertIn('无需物流',page.inner_text('#ruleTriggerModeHint'))
+            page.fill('#productKeyword','收货测试商品')
+            page.select_option('#selectedCard',str(self.cards[0]))
+            page.check('#ruleEnabled')
+            page.wait_for_function("()=>!bootstrap.Modal.getInstance(document.querySelector('#addDeliveryRuleModal'))._isTransitioning")
+            page.click('#addDeliveryRuleModal .modal-footer .btn-primary')
+            page.wait_for_function("()=>!document.body.classList.contains('modal-open')")
+            rule = next(r for r in self.db.get_all_delivery_rules(self.owner) if r['keyword']=='收货测试商品')
+            self.assertEqual(rule['trigger_mode'],'after_receipt')
+            page.evaluate("id=>editDeliveryRule(id)",rule['id'])
+            page.wait_for_selector('#editRuleTriggerMode')
+            self.assertEqual(page.input_value('#editRuleTriggerMode'),'after_receipt')
+            self.assertIn('交易完成',page.inner_text('#editRuleTriggerModeHint'))
+            page.select_option('#editRuleTriggerMode','auto')
+            page.wait_for_function("()=>!bootstrap.Modal.getInstance(document.querySelector('#editDeliveryRuleModal'))._isTransitioning")
+            page.click('#editDeliveryRuleModal .modal-footer .btn-primary')
+            page.wait_for_function("()=>!document.body.classList.contains('modal-open')")
+            self.assertEqual(self.db.get_delivery_rule_by_id(rule['id'])['trigger_mode'],'auto')
+            order_row = page.evaluate('''() => {
+                const box=document.createElement("tbody");
+                box.innerHTML=createOrderRow({order_id:"101",cookie_id:"shop",order_status:"shipped",
+                    receipt_delivery:"待确认收货 · 0/1"});
+                return [box.textContent.includes("待确认收货"),box.querySelector('[data-order-action="deliver"]').disabled];
+            }''')
+            self.assertEqual(order_row,[True,True])
             page.click('#skuOpen')
             page.wait_for_selector('#skuContent:not([hidden])')
             page.select_option('#skuProduct',label='shop · 同名商品 · A')
@@ -295,7 +324,10 @@ class SkuDeliveryTests(IsolatedDatabaseMixin,unittest.TestCase):
             rows=page.locator('#skuRows > div')
             for i,card in enumerate(self.cards):
                 rows.nth(i).locator('select').first.select_option(str(card))
+            rows.nth(1).get_by_label('触发方式').select_option('after_receipt')
+            rows.nth(1).get_by_text('付款后仅标记无需物流',exact=False).wait_for()
             rows.nth(1).locator('button').last.click()
+            rows.nth(1).get_by_role('status').filter(has_text='交易完成后发券').wait_for()
             page.locator('#skuRows').get_by_text('模拟命中 · 年卡库存',exact=False).wait_for()
             self.assertFalse(sku.active(self.db,self.scope))
             page.click('#skuSave')
@@ -330,6 +362,8 @@ class SkuDeliveryTests(IsolatedDatabaseMixin,unittest.TestCase):
             page.wait_for_selector('#skuRows > div')
             self.assertTrue(page.is_checked('#skuActive'))
             self.assertEqual(rows.first.locator('select').first.input_value(),str(self.cards[0]))
+            self.assertEqual(rows.nth(1).get_by_label('触发方式').input_value(),'after_receipt')
+            self.assertEqual(rows.first.get_by_label('触发方式').input_value(),'auto')
             self.assertFalse(errors,errors)
             self.assertEqual(self.db.conn.execute('SELECT count(*) FROM data_card_reservations').fetchone()[0],0)
             b.close()

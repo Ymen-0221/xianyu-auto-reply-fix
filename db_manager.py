@@ -1224,6 +1224,8 @@ Cookie数量: {cookie_count}
             sku_delivery.initialize(cursor)
             from utils import order_shipping
             order_shipping.initialize(cursor)
+            from utils import receipt_delivery
+            receipt_delivery.initialize(cursor)
 
             # 迁移notification_templates表以支持新的模板类型
             self._migrate_notification_templates(cursor)
@@ -1289,7 +1291,7 @@ Cookie数量: {cookie_count}
 
     def _ensure_delivery_rule_columns(self, cursor):
         """无条件确保 delivery_rules 表存在 trigger_mode / item_id 列（幂等）。"""
-        # trigger_mode：触发模式（auto/manual_only/external_only），默认 auto 兼容既有规则
+        # trigger_mode：触发模式（auto/after_receipt/manual_only/external_only），默认 auto 兼容既有规则
         try:
             self._execute_sql(cursor, "SELECT trigger_mode FROM delivery_rules LIMIT 1")
         except sqlite3.OperationalError:
@@ -7131,6 +7133,10 @@ Cookie数量: {cookie_count}
                     logger.warning(f"卡券 {card_id} 批量数据为空，无法预占")
                     return None
 
+                # 等待收货的订单只保留份数，不提前取出卡密。
+                from utils.receipt_delivery import held_units
+                if len(lines) <= held_units(self, card_id, exclude=order_id):
+                    return None
                 reserved_content = lines.pop(0)
                 remaining_content = '\n'.join(lines)
 
@@ -7274,8 +7280,11 @@ Cookie数量: {cookie_count}
             try:
                 cursor = self.conn.cursor()
                 self._execute_sql(cursor, '''
-                SELECT id FROM data_card_reservations
+                SELECT id FROM data_card_reservations r
                 WHERE status = 'reserved'
+                  AND NOT EXISTS (SELECT 1 FROM receipt_deliveries d
+                      WHERE d.order_id=r.order_id AND d.account=r.cookie_id AND d.card_id=r.card_id
+                        AND d.state IN ('sending','review'))
                   AND datetime(created_at) <= datetime('now', ?)
                 ORDER BY id ASC
                 ''', (f'-{int(ttl_minutes)} minutes',))

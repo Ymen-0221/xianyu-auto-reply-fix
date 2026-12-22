@@ -14883,11 +14883,15 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
 
         # 获取所有订单数据
         all_orders = []
+        from utils import receipt_delivery
         for cookie_id in user_cookies.keys():
+            receipt_status = receipt_delivery.statuses(db_manager,user_id,cookie_id)
             orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000)  # 增加限制数量
             # 为每个订单添加cookie_id信息
             for order in orders:
                 order['cookie_id'] = cookie_id
+                if order.get('order_id') in receipt_status:
+                    order['receipt_delivery'] = receipt_status[order['order_id']]
                 if normalize_order_status_value(order.get('order_status')) == 'partial_pending_finalize':
                     pending_states = db_manager.get_pending_platform_confirm_states(
                         cookie_id=cookie_id,
@@ -16581,6 +16585,11 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
         cookie_info = db_manager.get_cookie_details(cookie_id)
         if not cookie_info or cookie_info.get('user_id') != user_id:
             return {"success": False, "delivered": False, "message": "无权操作此订单"}
+
+        from utils import receipt_delivery
+        if receipt_delivery.get(db_manager, order_id):
+            return {"success": False, "delivered": False, "blocked": True,
+                    "message": "此订单由收货后发券流程管理，请查看订单进度和发货日志，避免重复发券"}
 
         # 获取 XianyuLive 实例
         xianyu_instance = cookie_manager.manager.get_xianyu_instance(cookie_id) if cookie_manager.manager else None

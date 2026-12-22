@@ -11,7 +11,7 @@ import unittest
 source = Path(__file__).parents[1] / 'utils' / 'order_detail_fetcher.py'
 tree = ast.parse(source.read_text(encoding='utf-8'))
 cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'OrderDetailFetcher')
-names = {'_extract_order_status_from_response', '_extract_status_from_text',
+names = {'_receipt_title_status', '_extract_order_status_from_response', '_extract_status_from_text',
          '_extract_status_matches_from_text', '_get_status_priority', '_reset_amount_capture',
          '_get_order_status', '_wait_for_response_capture_tasks'}
 cls.body = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
@@ -46,7 +46,8 @@ class StructuredOrderStatusTests(unittest.TestCase):
 
     def test_unpaid_shipped_refund_cancelled(self):
         for title, status in [('等待买家付款', 'pending_payment'), ('等待买家收货', 'shipped'),
-                              ('交易成功', 'completed'), ('退款中', 'refunding'), ('交易关闭', 'cancelled')]:
+                              ('等待买家确认收货', 'shipped'), ('已发货，等待买家确认收货', 'shipped'),
+                              ('交易完成', 'completed'), ('交易成功', 'completed'), ('退款中', 'refunding'), ('交易关闭', 'cancelled')]:
             with self.subTest(title=title):
                 self.payload['data']['components'][0]['data']['orderStatusInfo']['title'] = title
                 self.assertEqual(self.parse(), status)

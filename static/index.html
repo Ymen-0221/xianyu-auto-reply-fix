@@ -5335,7 +5335,8 @@
             <div class="mb-3">
               <label class="form-label">触发模式</label>
               <select class="form-select" id="ruleTriggerMode" onchange="updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint')">
-                <option value="auto" selected>自动发货（默认：付款自动 + 手动 + 外部）</option>
+                <option value="auto" selected>付款后发货（默认，支持手动及外部）</option>
+                <option value="after_receipt">确认收货后发券（付款时仅标记无需物流）</option>
                 <option value="manual_only">仅手动发货（付款静默跳过，仅后台手动触发）</option>
                 <option value="external_only">仅外部授权发货（付款跳过，拦截后台手动，仅外部 API 触发）</option>
               </select>
@@ -5403,7 +5404,8 @@
             <div class="mb-3">
               <label class="form-label">触发模式</label>
               <select class="form-select" id="editRuleTriggerMode" onchange="updateDeliveryTriggerModeHint('editRuleTriggerMode', 'editRuleTriggerModeHint')">
-                <option value="auto">自动发货（默认：付款自动 + 手动 + 外部）</option>
+                <option value="auto">付款后发货（默认，支持手动及外部）</option>
+                <option value="after_receipt">确认收货后发券（付款时仅标记无需物流）</option>
                 <option value="manual_only">仅手动发货（付款静默跳过，仅后台手动触发）</option>
                 <option value="external_only">仅外部授权发货（付款跳过，拦截后台手动，仅外部 API 触发）</option>
               </select>
@@ -5589,7 +5591,7 @@
   </style>
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.13"></script>
+  <script src="/static/js/app.js?v=1.2.14"></script>
   <script src="/static/js/user-permissions.js"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>

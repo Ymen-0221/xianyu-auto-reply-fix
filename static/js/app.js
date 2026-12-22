@@ -2256,6 +2256,7 @@ function renderDashboardDeliveryLogs(logs) {
             blocked_multiple_item_rules: '同商品多规则阻断',
             blocked_multiple_no_spec_rules: '多规则阻断',
             blocked_rule_mode_mismatch: '模式不一致',
+            after_receipt: '收货后发券',
             deferred_external_only: '待外部授权',
             deferred_manual_only: '仅手动跳过',
             blocked_external_only_manual: '仅外部拦截',
@@ -9793,7 +9794,9 @@ function renderDeliveryRulesList(rules) {
     // 触发模式标签
     const triggerMode = String(rule.trigger_mode || 'auto').toLowerCase();
     let triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-auto">自动发货</span>';
-    if (triggerMode === 'manual_only') {
+    if (triggerMode === 'after_receipt') {
+        triggerModeBadge = '<span class="badge bg-info text-dark">收货后发券</span>';
+    } else if (triggerMode === 'manual_only') {
         triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-manual">仅手动</span>';
     } else if (triggerMode === 'external_only') {
         triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-external">仅外部授权</span>';
@@ -9908,13 +9911,22 @@ async function refreshTodayDeliveryCount() {
     }
 }
 
+const receiptDeliveryHint = '付款后仅标记无需物流，不发消息。核实交易完成后再发券，平台自动确认也可能触发。请保持账号在线并开启自动确认发货。仅用于平台允许且已事先向买家说明交付时间的商品。';
+function confirmReceiptDelivery() {
+    return window.confirm(receiptDeliveryHint + ' 已核实并同意启用吗？');
+}
+
 // 更新触发模式说明文案
 function updateDeliveryTriggerModeHint(selectId, hintId) {
     const selectEl = document.getElementById(selectId);
     const hintEl = document.getElementById(hintId);
     if (!selectEl || !hintEl) return;
     const mode = selectEl.value || 'auto';
-    if (mode === 'manual_only') {
+    hintEl.classList.toggle('text-danger', mode === 'after_receipt');
+    hintEl.classList.toggle('text-muted', mode !== 'after_receipt');
+    if (mode === 'after_receipt') {
+        hintEl.textContent = receiptDeliveryHint;
+    } else if (mode === 'manual_only') {
         hintEl.textContent = '付款事件命中后静默跳过（不调卡券、不记失败、不告警），仅允许在后台手动触发发货。';
     } else if (mode === 'external_only') {
         hintEl.textContent = '付款事件静默跳过并等待外部触发，同时严格拦截后台普通手动发货且不回退其他规则；第一期仅支持单件订单。';
@@ -10237,6 +10249,7 @@ async function saveDeliveryRule() {
         return;
     }
 
+    if (enabled && triggerMode === 'after_receipt' && !confirmReceiptDelivery()) return;
     const ruleData = {
         keyword: keyword,
         card_id: parseInt(cardId),
@@ -10767,6 +10780,7 @@ async function updateDeliveryRule() {
         return;
     }
 
+    if (enabled && triggerMode === 'after_receipt' && !confirmReceiptDelivery()) return;
     const ruleData = {
         keyword: keyword,
         card_id: parseInt(cardId),
@@ -18750,7 +18764,7 @@ function createOrderRow(order) {
     const pendingConfirmTitle = pendingConfirmError || (isPendingConfirm ? '卡券已发出，平台确认发货失败，等待补确认' : '');
 
     // 判断是否可以手动发货（允许多次发货，除了交易关闭的订单）
-    const canDeliver = !['cancelled', 'refunding'].includes(normalizedStatus);
+    const canDeliver = !order.receipt_delivery && !['cancelled', 'refunding'].includes(normalizedStatus);
 
     let specHtml = '-';
     if (order.spec_name && order.spec_value) {
@@ -18794,6 +18808,7 @@ function createOrderRow(order) {
             </td>
             <td>
                 <span class="badge ${statusClass}" title="${pendingConfirmTitle}">${escapeHtml(statusText)}</span>
+                ${order.receipt_delivery ? `<div class="small text-primary mt-1">${escapeHtml(order.receipt_delivery)}</div>` : ''}
                 ${pendingConfirmError ? `<div class="small text-warning text-truncate mt-1" style="max-width: 140px;" title="${pendingConfirmError}">${pendingConfirmError}</div>` : ''}
             </td>
             <td>
@@ -19617,6 +19632,7 @@ async function showOrderDetail(orderId) {
                                         <tr><td>买家昵称</td><td>${safeBuyerNick}</td></tr>
                                         <tr><td>Cookie账号</td><td>${safeCookieId}</td></tr>
                                         <tr><td>订单状态</td><td><span data-order-status class="badge ${getOrderStatusClass(order.order_status)}">${safeStatusText}</span></td></tr>
+                                        ${order.receipt_delivery ? `<tr><td>收货后发券</td><td>${escapeHtml(order.receipt_delivery)}</td></tr>` : ''}
                                         ${safePendingConfirmError ? `<tr><td>补确认状态</td><td><span class="badge bg-warning-subtle text-warning-emphasis">待补确认${pendingConfirmUnits ? ` × ${pendingConfirmUnits}` : ''}</span><div class="small text-warning mt-1">${safePendingConfirmError}</div></td></tr>` : ''}
                                     </table>
                                 </div>

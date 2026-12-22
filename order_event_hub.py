@@ -76,6 +76,10 @@ def publish_order_update_event(order_id: str, source: str = "unknown") -> Option
     if user_id is None:
         return None
 
+    from utils import receipt_delivery
+    timing = receipt_delivery.statuses(db_manager,user_id,cookie_id,order_id)
+    if order_id in timing:
+        order['receipt_delivery'] = timing[order_id]
     event = build_order_update_event(order, source=source)
     order_event_hub.publish(user_id, event)
     return event

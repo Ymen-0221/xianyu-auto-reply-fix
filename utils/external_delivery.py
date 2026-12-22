@@ -7,7 +7,7 @@ import json
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-VALID_TRIGGER_MODES = ('auto', 'manual_only', 'external_only')
+VALID_TRIGGER_MODES = ('auto', 'after_receipt', 'manual_only', 'external_only')
 VALID_DELIVERY_TRIGGERS = ('auto', 'manual', 'external')
 
 EXTERNAL_TOKEN_PREFIX = 'xyext_'
@@ -117,7 +117,12 @@ def evaluate_rule_trigger_access(trigger_mode: Any, delivery_trigger: Any) -> Di
     mode = normalize_trigger_mode(trigger_mode, default='auto')
     trigger = normalize_delivery_trigger(delivery_trigger, default='auto')
 
-    if mode == 'auto':
+    if mode == 'after_receipt' and trigger != 'auto':
+        return dict(allowed=False, trigger_mode=mode, delivery_trigger=trigger,
+                    outcome='blocked_trigger', error_code='RECEIPT_REQUIRED',
+                    match_mode='after_receipt', reason='收货后发券规则由系统核实交易完成后执行，不允许提前发券')
+
+    if mode in ('auto', 'after_receipt'):
         return {
             'allowed': True,
             'trigger_mode': mode,

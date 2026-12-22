@@ -43,7 +43,7 @@ from utils.notification_dispatcher import (
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
 from utils.ai_item_context import build_ai_item_info
-from utils import ai_memory, ai_product, sku_delivery, order_shipping
+from utils import ai_memory, ai_product, sku_delivery, order_shipping, receipt_delivery
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
 
@@ -12147,7 +12147,7 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】免拼发货模块调用失败: {self._safe_str(e)}")
             return {"error": f"免拼发货模块调用失败: {self._safe_str(e)}", "order_id": order_id}
 
-    async def fetch_order_detail_info(self, order_id: str, item_id: str = None, buyer_id: str = None, debug_headless: bool = None, sid: str = None, force_refresh: bool = False, buyer_nick: str = None, buyer_id_source: str = None, shipping_only: bool = False):
+    async def fetch_order_detail_info(self, order_id: str, item_id: str = None, buyer_id: str = None, debug_headless: bool = None, sid: str = None, force_refresh: bool = False, buyer_nick: str = None, buyer_id_source: str = None, shipping_only: bool = False, receipt_only: bool = False):
         """获取订单详情信息（使用独立的锁机制，不受延迟锁影响）
 
         Args:
@@ -12158,6 +12158,7 @@ class XianyuLive:
             sid: 会话ID（如 56226853668@goofish），用于简化消息匹配订单
             force_refresh: 是否强制刷新（跳过缓存直接从闲鱼获取）
             shipping_only: 发货前仅更新收货记录，不修改规格、金额、订单状态或重试任务
+            receipt_only: 仅核对平台返回的原始订单状态，禁止回写低置信度结果
             buyer_nick: 买家昵称（从下单消息中提取）
         """
         # 使用独立的订单详情锁，不与自动发货锁冲突
@@ -12213,6 +12214,19 @@ class XianyuLive:
                     if not matched_detail:
                         recipient = None
                     shipping_status = db_manager._normalize_order_status(result.get('order_status')) if recipient else None
+                    evidence = result.pop('_receipt_status', 'unknown')
+                    if receipt_only:
+                        if not matched_detail or evidence not in ('completed','shipped','pending_ship','cancelled','refunding'):
+                            return None
+                        # 不把“提醒买家确认收货”、评价按钮、聊天文本当成交易完成。
+                        result['order_status'] = evidence
+                        result['order_status_source'] = 'structured_response'
+                        shipping_status = evidence
+                        if recipient and shipping_status == 'pending_ship':
+                            order_shipping.capture(db_manager, shipping_owner, self.cookie_id, str(order_id),
+                                                   recipient, status=shipping_status)
+                            order_shipping.remember_check(self, shipping_owner, order_id)
+                        return result
                     if shipping_only:
                         if recipient:
                             order_shipping.capture(db_manager, shipping_owner, self.cookie_id, str(order_id),
@@ -12517,8 +12531,8 @@ class XianyuLive:
                              chat_id: str = None, send_user_name: str = None, include_meta: bool = False,
                              data_preview_index: int = 0, delivery_unit_index: int = 1,
                              delivery_trigger: str = 'auto', delivery_context: dict = None,
-                             expected_quantity: int = None):
-        """自动发货功能 - 匹配规则并准备发货内容，不直接提交副作用。"""
+                             expected_quantity: int = None, receipt_job: dict = None):
+        """匹配规则。收货后发券的首阶段只处理无需物流，第二阶段由持久化队列触发。"""
         from utils.external_delivery import (
             contains_placeholder,
             evaluate_rule_trigger_access,
@@ -12592,6 +12606,12 @@ class XianyuLive:
                 return content if success else None
 
             from db_manager import db_manager
+
+            # 已排队的订单不因规则后改、手动补发或外部调用而提前领卡。
+            if order_id and receipt_job is None and receipt_delivery.get(db_manager, order_id):
+                return build_result(False, error='已进入收货后发券流程，请在订单中查看进度',
+                                    outcome='deferred' if effective_trigger=='auto' else 'blocked_trigger',
+                                    match_mode_value='after_receipt', error_code='RECEIPT_REQUIRED')
 
             # 跨触发入口统一待核查与并发/残留 processing 锁定：订单若存在尚未核查放行的外部不确定结果记录，
             # 或存在其他正在处理中/崩溃残留的外部请求，均在订单锁内阻断再次领卡。
@@ -12771,8 +12791,10 @@ class XianyuLive:
                     return 'one_spec'
                 return 'no_spec'
 
-            # 只要有订单ID就尝试拉取订单详情；规格商品缺失规格时自动重试，提升精确命中率
-            if order_id:
+            # 队列已强刷核实订单，按原订单规格重新匹配，不从消息推断。
+            if receipt_job is not None:
+                _apply_spec_from_order_detail(initial_order)
+            elif order_id:
                 logger.info(f"检测到订单ID，获取订单详情用于规则匹配: {order_id}")
                 max_detail_attempts = 3 if item_config_multi_spec else 1
                 for attempt in range(1, max_detail_attempts + 1):
@@ -13026,6 +13048,20 @@ class XianyuLive:
                     error_code=trigger_access['error_code'],
                 )
 
+            if receipt_job is not None:
+                if (effective_trigger!='auto' or receipt_job['order_id']!=str(order_id)
+                        or not receipt_delivery.allowed_release(db_manager,self,receipt_job,rule)):
+                    return build_result(False, error='待发券订单与当前规则不一致', matched_rule=rule,
+                                        match_mode_value='after_receipt',outcome='blocked_trigger')
+            elif trigger_access['trigger_mode']==receipt_delivery.MODE:
+                if effective_trigger!='auto' or delivery_unit_index!=1:
+                    return build_result(False,error='等待确认收货',outcome='deferred')
+                outcome,reason = await receipt_delivery.start(db_manager,self,rule,order_id,item_id,
+                                                              send_user_id,expected_quantity)
+                return build_result(False,error=reason,matched_rule=rule,match_mode_value='after_receipt',
+                                    outcome='deferred' if outcome=='skipped' else outcome,
+                                    error_code='RECEIPT_WAIT')
+
             # 第一期外部授权规则（以及外部请求使用一次性 delivery_token 模板时）仅允许单件订单，避免在多件循环中复用一次性凭证
             resolved_quantity = 1
             if expected_quantity is not None:
@@ -13101,7 +13137,7 @@ class XianyuLive:
                 logger.info(f"✅ 匹配无规格发货规则: {rule['keyword']} -> {rule['card_name']} ({rule['card_type']})")
 
             # 获取延时设置
-            delay_seconds = rule.get('card_delay_seconds', 0)
+            delay_seconds = 0 if receipt_job is not None else rule.get('card_delay_seconds', 0)
 
             # 执行延时（只准备内容，不执行确认发货）
             if delay_seconds and delay_seconds > 0:
@@ -13119,6 +13155,13 @@ class XianyuLive:
                 if not refreshed or refreshed['sku_version'] != rule['sku_version'] or refreshed['card_id'] != rule['card_id']:
                     return blocked_sku('规格或卡券配置已更改，请重新核查')
                 rule = refreshed
+
+            if receipt_job is None and order_id and rule.get('id'):
+                # 延时期间切换为收货后发券也不能沿用之前的即时触发方式。
+                latest = db_manager.get_delivery_rule_by_id(rule['id'],self.user_id)
+                if (latest and latest.get('trigger_mode')==receipt_delivery.MODE) or receipt_delivery.get(db_manager,order_id):
+                    return build_result(False,error='发券时机已更改，请核对订单',outcome='deferred',
+                                        matched_rule=rule,match_mode_value='after_receipt')
 
             # 检查是否存在订单ID，只有存在订单ID才处理发货内容
             if order_id:
@@ -16519,6 +16562,7 @@ class XianyuLive:
                 raise
         except websockets.exceptions.ConnectionClosedError as e:
             logger.warning(f"【{self.cookie_id}】WebSocket连接关闭: {self._safe_str(e)}")
+            raise
         except Exception as e:
             logger.error(f"【{self.cookie_id}】单次发送发货步骤异常: {self._safe_str(e)}")
             raise
@@ -18814,6 +18858,7 @@ class XianyuLive:
                     # 兼容不同版本的websockets库
                     async with await self._create_websocket_connection(headers) as websocket:
                         self.ws = websocket
+                        receipt_task = None
                         logger.info(f"【{self.cookie_id}】WebSocket连接建立成功，开始初始化...")
 
                         try:
@@ -18884,6 +18929,7 @@ class XianyuLive:
                             logger.info(f"【{self.cookie_id}】WebSocket连接状态正常，等待服务器消息...")
                             logger.info(f"【{self.cookie_id}】准备进入消息循环...")
 
+                            receipt_task = self._create_tracked_task(receipt_delivery.watch(self, websocket))
                             async for message in websocket:
                                 try:
                                     message_data = json.loads(message)
@@ -18930,6 +18976,9 @@ class XianyuLive:
                                     logger.error(f"处理消息出错: {self._safe_str(e)}")
                                     continue
                         finally:
+                            if receipt_task is not None:
+                                receipt_task.cancel()
+                                await asyncio.gather(receipt_task, return_exceptions=True)
                             # 停止消息队列工作协程
                             if self.message_queue_enabled and self.message_queue_running:
                                 logger.info(f"【{self.cookie_id}】正在停止消息队列工作协程...")

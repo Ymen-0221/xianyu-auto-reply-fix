@@ -2,7 +2,7 @@
 window.skuDeliveryUI = (() => {
     const el = id => document.getElementById(id);
     const allowed = () => ['items','cards','delivery'].every(f => window.hasFeature?.(f));
-    const modes = {auto:'自动发货', manual_only:'仅手动', external_only:'仅外部授权'};
+    const modes = {auto:'付款后发货', after_receipt:'收货后发券', manual_only:'仅手动', external_only:'仅外部授权'};
     let items = [], selected = null, data = null, epoch = 0, dirty = false, saving = false;
     const node = (tag, classes, text) => {
         const n = document.createElement(tag);
@@ -152,7 +152,11 @@ window.skuDeliveryUI = (() => {
         const action=node('div','col-6 col-lg-2');
         action.append(test);
         line.append(state,action);
-        wrap.append(line,out);
+        const timing=node('div','small text-warning-emphasis mt-2',receiptDeliveryHint);
+        const showTiming=()=>{timing.hidden=trigger.value!=='after_receipt';};
+        trigger.addEventListener('change',showTiming);
+        showTiming();
+        wrap.append(line,timing,out);
         wrap.mapping=()=>{
             if (!choice.value) return null;
             if (!limit.disabled && !limit.reportValidity()) throw new Error('请检查库存预警线');
@@ -182,7 +186,7 @@ window.skuDeliveryUI = (() => {
             if(run!==epoch || JSON.stringify(trial.config)!==JSON.stringify(config()) ||
                 key(trial.specs)!==key(read()) || (out===el('skuResult') && trigger!==el('skuTestMode').value)) return;
             out.className='small text-break mt-1 '+(result.ok?'text-success':'text-danger');
-            out.textContent=result.ok?'模拟命中 · '+result.card.name+' #'+result.card.id+' · 未实际发货':'将拦截 · '+result.reason;
+            out.textContent=result.ok?'模拟命中 · '+result.card.name+' #'+result.card.id+(result.trigger==='after_receipt'?' · '+result.reason:'')+' · 未实际发货':'将拦截 · '+result.reason;
         } catch(e) {if(run===epoch) feedback(e.message,true);}
     }
     function render() {
@@ -264,6 +268,7 @@ window.skuDeliveryUI = (() => {
         if (!data || saving) return;
         try {
             const payload=config();
+            if (payload.active && payload.rows.some(row=>row.trigger==='after_receipt') && !confirmReceiptDelivery()) return;
             if (payload.active && payload.rows.length<el('skuRows').children.length &&
                 !confirm('有规格尚未选择卡券。未绑定的规格将拦截发货，确认保存？')) return;
             if (data.config.active && !payload.active && !confirm('关闭后将恢复原发货规则，可能命中普通卡券。确认关闭？')) return;

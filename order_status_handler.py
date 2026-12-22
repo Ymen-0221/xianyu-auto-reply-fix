@@ -324,7 +324,9 @@ class OrderStatusHandler:
             return 'refund_cancelled'
         if '退款中' in normalized or '退货退款' in normalized or '退款关闭' in normalized:
             return 'refunding'
-        if '买家确认收货' in normalized:
+        if re.search(r'(?:等待|等候|待|提醒|请)买家确认收货', normalized):
+            return 'shipped'
+        if '买家确认收货' in normalized or '买家已确认收货' in normalized or normalized == '交易完成':
             return 'completed'
         if '快给ta一个评价吧' in normalized:
             return 'completed'

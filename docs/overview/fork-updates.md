@@ -40,6 +40,16 @@
 | 新版外部授权的测试适配 | tests/test_delivery_rule_item_binding.py、tests/test_item_sync_jobs.py、tests/test_external_delivery_control.py | 用临时会话验证发货规则增改，模拟商品任务时断言 products:read。后台专属接口和匿名请求返回 401，共用接口对缺少对应读取范围的订单授权返回 403。 |
 | 订单收货信息 | utils/order_recipient.py、utils/order_shipping.py、utils/order_detail_fetcher.py、utils/order_history_sync.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{order-shipping,app}.js、tests/test_order_shipping.py、tests/test_api_card_manual_delivery.py | 核对发货前改址、失败重试、并发刷新、首件锁定、补确认、旧库升级与发货后状态回退。模拟卖家详情、历史列表、实时订单和刷新。核对错单与冲突、规格隔离、密文、权限、快照、补录、备份恢复。用 Chromium 在桌面和窄屏验证掩码、查看、编辑、刷新和清除。 |
 | 账密登录进度与取消 | reply_server.py、utils/xianyu_slider_stealth.py、static/index.html、static/js/app.js、tests/test_password_login_feedback.py | 在隔离库与模拟 Chromium 页面核对桌面、窄屏、等待阶段、手动验证倒计时、取消后主动切换扫码、登录过期、网络中断、旧响应、保存与取消互斥、失败原因脱敏和弹窗。只显示既有人工验证等待时间，平台验证要求不变，不自动重交账密。无配置与数据库变更。 |
+| 确认收货后发券 | utils/{receipt_delivery,external_delivery,sku_delivery,order_detail_fetcher}.py、XianyuAutoAsync.py、db_manager.py、order_status_handler.py、order_event_hub.py、reply_server.py、static/index.html、static/js/{app,sku-delivery}.js、tests/test_{receipt_delivery,sku_delivery,structured_order_status_hotfix}.py | 隔离库模拟普通、简化、补偿发货与多件付款，覆盖无需物流、订单归属、真实解析器、缓存与冲突、退款、撤销、规则修改、库存预留、接口调用、重启、超时和并发去重。用离线 Chromium 验证新增、编辑、SKU 模拟与保存、移动端以及手动发货拦截。 |
+
+### 确认收货后发券升级与回滚
+
+- 在「自动发货 → 发货规则 → 添加规则或编辑 → 触发模式」选择「确认收货后发券」。严格匹配商品在「配置 SKU 发货」逐项设置「触发方式」。已有规则和默认付款触发行为保持不变。上线不迁移历史订单，不主动开启新模式。仅用于平台允许且买家已事先了解交付时间的商品，账号须在线并开启自动确认发货，用户须有发货权限。
+- 核实卖家端订单已付款待发货、商品、买家、权限、绑定与库存后，只调用无需物流发货，保留发货前收货记录。该阶段发货流程不向买家发送文字、图片或卡券，不调用卡券服务商。批量库存按剩余件数预留，开启多数量发货时按订单数量处理。需要询问充值账号的亦凡卡券不支持。手动、外部授权和变更规则均不能绕过队列。
+- 在线账号每轮检查最多 4 个到期任务，轮间等待 8 秒。收到交易完成状态后提前核实，漏通知先约 5 分钟、再约每 15 分钟补查。只采信强制刷新的对应订单详情接口成功返回的当前状态组件，忽略缓存、提醒、时间线、聊天和按钮。平台自动确认后返回相同完成状态时也会发券。卡券延时从核实交易完成起算，发送前再次核对。已有发货逻辑逐件消费及计数，无需重复标记发货。
+- 退款或售后中暂停，交易关闭停止。订单管理、详情及发货日志可核对进度。原规则、卡券或权限不可用时先检查配置并恢复原绑定。若发券中断、发送结果不明或多次无法确认标记结果，人工对照平台订单、聊天、发货日志和服务商记录核查，避免盲目重发。未发券前勿删除订单或移交账号。
+- 启动时幂等新增 receipt_deliveries 表、receipt_due 和 receipt_stock 索引、状态唤醒及订单删除、账号删除和转移清理触发器。队列按订单保存用户、账号、商品、买家、规则和卡券 ID、规格、件数、延时、进度与核实时间，不存卡密。普通 JSON 配置备份不含队列。迁移须使用完整数据库与配套密钥、上传及浏览器状态。无新增依赖或环境变量。
+- 旧版本可能将未知的 after_receipt 当成即时发货或无法读取 SKU 配置。回滚前暂停对应账号与订单入口，备份最新状态，逐单核对并妥善处理未完成任务及预留库存，停用涉及的新规则并清理普通和 SKU 配置中的新触发值。隔离验证后才能切回旧版本。保留新订单增量，禁止用旧快照直接覆盖或在旧版自动补发。
 
 ### 订单收货信息升级与回滚
 

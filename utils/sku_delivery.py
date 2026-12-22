@@ -72,7 +72,7 @@ class Mapping(BaseModel):
     specs: list[Spec] = Field(min_length=1, max_length=2)
     card_id: StrictInt = Field(gt=0, le=9223372036854775807)
     threshold: StrictInt = Field(default=3, ge=0, le=999999)
-    trigger: Literal['auto','manual_only','external_only'] = 'auto'
+    trigger: Literal['auto','after_receipt','manual_only','external_only'] = 'auto'
 
 
 class Config(BaseModel):
@@ -262,7 +262,7 @@ def require_item(db,scope):
     return row
 
 
-def card_list(db, owner, card_id=None):
+def card_list(db, owner, card_id=None, *, available=True):
     sql = '''SELECT id,name,type,enabled,spec_name,spec_value,spec_name_2,spec_value_2,is_multi_spec,
         CASE WHEN type='data' THEN data_content END FROM cards WHERE user_id=?'''
     params = [owner]
@@ -279,6 +279,9 @@ def card_list(db, owner, card_id=None):
             except ValueError:
                 compatible = False
         stock = sum(bool(s.strip()) for s in (data or '').split('\n')) if kind=='data' else None
+        if available and stock:
+            from utils.receipt_delivery import held_units
+            stock = max(0,stock - held_units(db, cid))
         cards[cid] = dict(id=cid,name=name,type=kind,enabled=bool(enabled),specs=specs,valid=compatible,stock=stock)
     return cards
 
@@ -346,7 +349,8 @@ def simulate(db, scope, trial):
             return dict(ok=False,reason=permission['reason'])
         if card['stock']==0:
             return dict(ok=False,reason='对应批量卡券已无可用库存')
-        return dict(ok=True,card=card,reason='精确匹配',trigger=row.trigger)
+        reason = '付款后仅标记无需物流，交易完成后发券' if row.trigger == 'after_receipt' else '精确匹配'
+        return dict(ok=True,card=card,reason=reason,trigger=row.trigger)
 
 
 def build_rule(db,scope,specs):

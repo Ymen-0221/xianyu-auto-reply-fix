@@ -95,6 +95,7 @@ class OrderDetailFetcher:
         self._captured_sku_candidates: List[Dict[str, Any]] = []
         self._captured_quantity_candidates: List[Dict[str, Any]] = []
         self._captured_order_status = 'unknown'
+        self._receipt_evidence = set()
         self._recipient = {}
         self._matched_detail = False
         self._pending_response_tasks = set()
@@ -491,6 +492,8 @@ class OrderDetailFetcher:
 
                     # 仅供入库端消费，避免把收货字段放入通用订单字典、日志或通知。
                     await self._wait_for_response_capture_tasks(timeout=0.5)
+                    result['_receipt_status'] = (next(iter(self._receipt_evidence))
+                                                 if len(self._receipt_evidence)==1 else 'unknown')
                     try:
                         recipient = self._recipient
                         if recipient == {}:
@@ -649,6 +652,7 @@ class OrderDetailFetcher:
         self._captured_sku_candidates = []
         self._captured_quantity_candidates = []
         self._captured_order_status = 'unknown'
+        self._receipt_evidence = set()
         self._recipient = {}
         self._matched_detail = False
         self._pending_response_tasks = set()
@@ -1421,6 +1425,22 @@ class OrderDetailFetcher:
 
         return candidates
 
+    @staticmethod
+    def _receipt_title_status(title):
+        """Only explicit order headings can authorize the two phases of a deferred delivery."""
+        text = re.sub(r'\s+', '', str(title or '')).strip('。!！').replace(',', '，')
+        if re.fullmatch(r'(?:(?:买家)?已?确认收货，)?交易(?:成功|完成)|买家已确认收货|已完成', text):
+            return 'completed'
+        if re.fullmatch(r'(?:卖家已发货，|已发货，)?等待买家(?:确认)?收货|待收货|已发货', text):
+            return 'shipped'
+        if re.fullmatch(r'买家已付款(?:，请(?:尽快|及时)发货)?|等待(?:你|卖家)发货|待发货|付款完成待发货',text):
+            return 'pending_ship'
+        if text in ('交易关闭','交易已关闭','订单关闭','已关闭','退款成功','已退款'):
+            return 'cancelled'
+        if ('退款' in text or '售后' in text) and text not in ('退款关闭', '售后关闭'):
+            return 'refunding'
+        return 'unknown'
+
     def _extract_order_status_from_response(self, payload, order_id: str) -> str:
         """Read only the current order's authoritative status, never timeline nodes."""
         if not isinstance(payload, dict) or payload.get('api') != 'mtop.idle.web.trade.order.detail':
@@ -1443,9 +1463,8 @@ class OrderDetailFetcher:
             title = info.get('title') if isinstance(info, dict) else None
             if not isinstance(title, str):
                 continue
-            if title.strip() == '买家已付款，请尽快发货':
-                status = 'pending_ship'
-            else:
+            status = self._receipt_title_status(title)
+            if status == 'unknown':
                 status = self._extract_status_from_text(title, source='selector')
             if status != 'unknown':
                 statuses.add(status)
@@ -1486,6 +1505,12 @@ class OrderDetailFetcher:
             if str(order_id) == self._active_order_id:
                 if order_recipient.detail_matches(url, payload, str(order_id)):
                     self._matched_detail = True
+                    for component in payload['data'].get('components') or []:
+                        if isinstance(component,dict) and component.get('render')=='orderStatusVO':
+                            data = component.get('data')
+                            info = data.get('orderStatusInfo') if isinstance(data,dict) else None
+                            title = info.get('title') if isinstance(info, dict) else None
+                            self._receipt_evidence.add(self._receipt_title_status(title))
                     try:
                         recipient = order_recipient.from_data(payload['data'], str(order_id))
                     except Exception:
@@ -2181,6 +2206,8 @@ class OrderDetailFetcher:
                 ('pending_payment', ['修改价格', '等待付款']),
             ]
 
+        if re.search(r'(?:等待|提醒|待|请|等候)买家确认收货', normalized_text):
+            normalized_text = normalized_text.replace('买家确认收货', '买家收货')
         matched_statuses: Dict[str, list] = {}
         for status, patterns in status_patterns:
             matched_patterns = [pattern for pattern in patterns if pattern in normalized_text]
