@@ -41,6 +41,15 @@
 | 订单收货信息 | utils/order_recipient.py、utils/order_shipping.py、utils/order_detail_fetcher.py、utils/order_history_sync.py、XianyuAutoAsync.py、db_manager.py、reply_server.py、static/index.html、static/js/{order-shipping,app}.js、tests/test_order_shipping.py、tests/test_api_card_manual_delivery.py | 核对发货前改址、失败重试、并发刷新、首件锁定、补确认、旧库升级与发货后状态回退。模拟卖家详情、历史列表、实时订单和刷新。核对错单与冲突、规格隔离、密文、权限、快照、补录、备份恢复。用 Chromium 在桌面和窄屏验证掩码、查看、编辑、刷新和清除。 |
 | 账密登录进度与取消 | reply_server.py、utils/xianyu_slider_stealth.py、static/index.html、static/js/app.js、tests/test_password_login_feedback.py | 在隔离库与模拟 Chromium 页面核对桌面、窄屏、等待阶段、手动验证倒计时、取消后主动切换扫码、登录过期、网络中断、旧响应、保存与取消互斥、失败原因脱敏和弹窗。只显示既有人工验证等待时间，平台验证要求不变，不自动重交账密。无配置与数据库变更。 |
 | 确认收货后发券 | utils/{receipt_delivery,external_delivery,sku_delivery,order_detail_fetcher}.py、XianyuAutoAsync.py、db_manager.py、order_status_handler.py、order_event_hub.py、reply_server.py、static/index.html、static/js/{app,sku-delivery}.js、tests/test_{receipt_delivery,sku_delivery,structured_order_status_hotfix}.py | 隔离库模拟普通、简化、补偿发货与多件付款，覆盖无需物流、订单归属、真实解析器、缓存与冲突、退款、撤销、规则修改、库存预留、接口调用、重启、超时和并发去重。用离线 Chromium 验证新增、编辑、SKU 模拟与保存、移动端以及手动发货拦截。 |
+| 外部订单计数和异步聊天流 | utils/access_control.py、reply_server.py、tests/test_user_permissions.py、tests/test_order_list.py | 仅统计需订单与外部权限及 orders:read，无需授予发货。聊天流按渠道复核在线客服、外部授权、账号归属及 messages:stream，验证撤权、移交、吊销、队列积压和聊天字段隔离。核对补录排序与发券状态同屏。 |
+
+### 2026-12-24 同步上游主分支
+
+从自有 4634d51 合入上游 2f85e7c，双方基点 778fbe9。同步 v2.2.1 及后续三个提交，包括网关建连重试、IPv6 不可用时回退 IPv4、订单排序与会话兜底。检查更新仍跟踪上游正式版。
+
+- 保留消息换行、店铺广播分流、自动消息去重和 AI 入库关联。保留订单详情关闭超时、发货前收货信息快照、确认收货证据与发券进度。保留原自动发货及收货后发券两种规则。
+- 新外部订单统计只读，原有发货相关接口权限不变。聊天流在转发前及心跳时重新检查有效权限，外部仅发送聊天展示字段。测试使用临时库和模拟事件，不接触线上账号。
+- 运行依赖、表结构和部署配置不变。切换前停服备份并核验数据库。回退时保存最新状态，暂停使用新增授权范围的集成后切回上一个已验证版本，保留增量数据。
 
 ### 确认收货后发券升级与回滚
 

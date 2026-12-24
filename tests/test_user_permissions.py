@@ -1,4 +1,5 @@
 """在临时 SQLite 与 Chromium 内验证组继承、动态鉴权和管理界面。"""
+import asyncio
 from contextlib import chdir
 import importlib
 import os
@@ -176,6 +177,64 @@ class AccessTests(unittest.TestCase):
             self.assertEqual((row['id'], row['value'], row['username']), ('shop', '', ''))
             self.assign(group, accounts=True, external=False)
             self.assertEqual(self.client.get('/cookies/details', headers=headers).status_code, 403)
+
+    def test_external_order_count_requires_orders_and_external_but_not_delivery(self):
+        token = self.db.create_external_api_token(self.uid, 'count', ['orders:read'])
+        headers = {'X-API-Token': token['token']}
+        self.db.save_cookie('shop', 'synthetic', self.uid)
+        url = '/api/external/orders/count?cookie_id=shop&item_id=item&buyer_id=buyer'
+        group = self.create('external', 'orders')
+        self.assign(group)
+        self.assertEqual(self.client.get(url, headers=headers).json()['order_count'], 0)
+        for missing in ('external', 'orders'):
+            self.assign(group, **{missing: False})
+            self.assertEqual(self.client.get(url, headers=headers).status_code, 403)
+
+    def test_stream_rechecks_member_and_token_before_forwarding(self):
+        self.db.save_cookie('shop', 'synthetic', self.uid)
+        group = self.create('external', 'chat')
+        token = self.db.create_external_api_token(self.uid, 'stream', ['messages:stream'])
+        external = dict(user_id=self.uid, auth_type='external_token', external_token_id=token['id'])
+        web = dict(user_id=self.uid)
+        event = dict(type='chat.message', timestamp=1, cookie_id='shop',
+                     data=dict(content='hello', ai_memory='private', extra_json='private'))
+
+        async def check():
+            for auth, missing in [(web, 'chat'), (external, 'chat'), (external, 'external'),
+                                  (external, 'token')]:
+                self.assign(group)
+                response = await self.server.stream_chat_messages(
+                    mock.Mock(is_disconnected=mock.AsyncMock(return_value=False)), auth)
+                stream = response.body_iterator
+                self.assertIn('stream.ready', await anext(stream))
+                self.server.chat_event_hub.publish(self.uid, event)
+                result = await asyncio.wait_for(anext(stream), 2)
+                self.assertIn('hello', result)
+                if auth is external:
+                    self.assertNotIn('private', result)
+                self.server.chat_event_hub.publish(self.uid, event)
+                if missing == 'token':
+                    self.db.revoke_external_api_token(token['id'], self.uid)
+                else:
+                    self.assign(group, **{missing: False})
+                with self.assertRaises(StopAsyncIteration):
+                    await asyncio.wait_for(anext(stream), 2)
+                self.assertFalse(self.server.chat_event_hub._async_subscribers.get(self.uid))
+        asyncio.run(check())
+
+    def test_stream_skips_queued_message_after_account_transfer(self):
+        self.db.save_cookie('shop', 'synthetic', self.uid)
+        async def check():
+            response = await self.server.stream_chat_messages(
+                mock.Mock(is_disconnected=mock.AsyncMock(return_value=False)), dict(user_id=self.uid))
+            stream = response.body_iterator
+            self.assertIn('stream.ready', await anext(stream))
+            self.server.chat_event_hub.publish(self.uid, dict(cookie_id='shop', data={'content': 'old'}))
+            with self.db.conn as conn:
+                conn.execute('UPDATE cookies SET user_id=? WHERE id=?', (self.admin_id, 'shop'))
+            with self.assertRaises(StopAsyncIteration):
+                await asyncio.wait_for(anext(stream), 2)
+        asyncio.run(check())
 
     def test_card_with_generated_rule_checks_live_delivery_permission_first(self):
         scopes = ['cards:write', 'delivery:write']

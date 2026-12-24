@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request, BackgroundTasks
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request, BackgroundTasks, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -71,7 +71,12 @@ from utils.notification_dispatcher import (
     render_notification_template,
     resolve_verification_type_label,
 )
-from chat_event_hub import chat_event_hub, publish_chat_message
+from chat_event_hub import (
+    ChatStreamLimitExceeded,
+    STREAM_CLOSE_SENTINEL,
+    chat_event_hub,
+    publish_chat_message,
+)
 from order_event_hub import order_event_hub, publish_order_update_event
 from utils.security_helpers import (
     INTERNAL_REPLY_TOKEN_HEADER,
@@ -2903,19 +2908,19 @@ async def send_message_api(
 ):
     """使用登录凭证和API秘钥发送消息，仅允许操作当前用户自己的账号。"""
     try:
-        # 清理所有参数中的换行符
+        # 清理 ID 类参数中的换行符（防注入）；正文 message 保留换行
         def clean_param(param_str):
             """清理参数中的换行符"""
             if isinstance(param_str, str):
                 return param_str.replace('\\n', '').replace('\n', '')
             return param_str
 
-        # 秘钥必须精确匹配，仅清理业务参数
+        # 秘钥必须精确匹配，仅清理 ID 类参数；正文 message 保留换行（目录等需换行展示）
         cleaned_api_key = request.api_key
         cleaned_cookie_id = clean_param(request.cookie_id)
         cleaned_chat_id = clean_param(request.chat_id)
         cleaned_to_user_id = clean_param(request.to_user_id)
-        cleaned_message = clean_param(request.message)
+        cleaned_message = request.message
 
         # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
         # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验，行为不变。
@@ -4291,7 +4296,11 @@ def _build_chat_sessions_from_recent_orders(cookie_id: str, limit: int = 50) -> 
     """当本地 chat_messages 为空时，基于最近订单构造可点击会话入口。"""
     sessions: List[Dict[str, Any]] = []
     seen_chat_ids = set()
-    orders = db_manager.get_orders_by_cookie(cookie_id, limit=max(limit * 4, 100))
+    orders = db_manager.get_orders_by_cookie(
+        cookie_id,
+        limit=max(limit * 4, 100),
+        require_sid=True,
+    )
 
     for order in orders:
         sid = str(order.get('sid') or '').strip()
@@ -14886,7 +14895,8 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
         from utils import receipt_delivery
         for cookie_id in user_cookies.keys():
             receipt_status = receipt_delivery.statuses(db_manager,user_id,cookie_id)
-            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000)  # 增加限制数量
+            # 截取前先按下单时间排序，避免补录的历史订单挤掉近期订单。
+            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000, by_platform_time=True)
             # 为每个订单添加cookie_id信息
             for order in orders:
                 order['cookie_id'] = cookie_id
@@ -14912,8 +14922,11 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
 
         # 历史订单补录后优先按平台下单时间展示，回退到本地入库时间
         all_orders.sort(
-            key=lambda x: x.get('platform_created_at') or x.get('created_at') or '',
-            reverse=True
+            key=lambda x: (
+                str(x.get('platform_created_at') or '').strip() or str(x.get('created_at') or '').strip(),
+                str(x.get('created_at') or '').strip(),
+            ),
+            reverse=True,
         )
 
         log_with_user('info', f"用户订单查询成功，共 {len(all_orders)} 条记录", current_user)
@@ -16316,25 +16329,68 @@ async def chat_send_message(
         raise HTTPException(status_code=500, detail="发送消息失败")
 
 
-@app.get('/api/chat/stream')
-def stream_chat_messages(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """聊天消息实时事件流"""
-    user_id = current_user['user_id']
-    subscriber = chat_event_hub.subscribe(user_id)
+# 对外仅发送聊天展示字段，排除内部上下文、草稿和原始扩展数据。
+_EXTERNAL_CHAT_FIELDS = frozenset({
+    'msg_id', 'chat_id', 'sender_id', 'sender_name', 'content', 'content_type',
+    'image_url', 'item_id', 'direction', 'reply_source', 'media_url', 'link_url', 'created_at',
+})
 
-    def event_generator():
+
+@app.get('/api/chat/stream')
+async def stream_chat_messages(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:stream')),
+):
+    """聊天消息实时事件流（异步 SSE，支持后台会话与 messages:stream 外部 Token）。"""
+    user_id = current_user['user_id']
+    external_token_id = (
+        current_user.get('external_token_id')
+        if current_user.get('auth_type') == 'external_token' else None
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        subscriber = chat_event_hub.subscribe_async(
+            user_id,
+            loop=loop,
+            token_id=external_token_id,
+        )
+    except ChatStreamLimitExceeded:
+        raise HTTPException(status_code=429, detail="当前账号实时消息流并发连接数已达上限，请关闭闲置连接后重试")
+
+    async def event_generator():
         try:
             yield format_sse_event('stream.ready', {'type': 'stream.ready', 'timestamp': int(time.time() * 1000)})
             while True:
+                if await request.is_disconnected():
+                    break
                 try:
-                    event = subscriber.get(timeout=25)
-                    if not db_manager.access.allows(user_id, 'chat'):
-                        return
-                    yield format_sse_event(event.get('type', 'chat.message'), event)
-                except queue.Empty:
+                    event = await asyncio.wait_for(subscriber.queue.get(), timeout=25)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    if not await asyncio.to_thread(db_manager.access.chat_stream_allowed, user_id, external_token_id):
+                        break
                     yield format_sse_event('ping', {'type': 'ping', 'timestamp': int(time.time() * 1000)})
+                    continue
+                if event is STREAM_CLOSE_SENTINEL:
+                    yield format_sse_event('stream.closed', {
+                        'type': 'stream.closed',
+                        'reason': 'token_revoked',
+                        'timestamp': int(time.time() * 1000),
+                    })
+                    break
+                # 消息入队后仍可能撤权、吊销或移交账号，发送前以当前归属和权限为准。
+                cookie_id = event.get('cookie_id')
+                if not cookie_id or not await asyncio.to_thread(
+                    db_manager.access.chat_stream_allowed, user_id, external_token_id, cookie_id
+                ):
+                    break
+                if external_token_id is not None:
+                    payload = {k: v for k, v in event['data'].items() if k in _EXTERNAL_CHAT_FIELDS}
+                    event = dict(type='chat.message', timestamp=event['timestamp'], cookie_id=cookie_id, data=payload)
+                yield format_sse_event(event.get('type', 'chat.message'), event)
         finally:
-            chat_event_hub.unsubscribe(user_id, subscriber)
+            chat_event_hub.unsubscribe_async(user_id, subscriber)
 
     return StreamingResponse(
         event_generator(),
@@ -17199,6 +17255,7 @@ def revoke_external_token(token_id: int, current_user: Dict[str, Any] = Depends(
     ok = db_manager.revoke_external_api_token(token_id=token_id, user_id=current_user['user_id'])
     if not ok:
         raise HTTPException(status_code=404, detail="外部 API Token 不存在")
+    chat_event_hub.disconnect_external_token(current_user['user_id'], token_id)
     return {"success": True, "message": "外部 API Token 已吊销"}
 
 
@@ -17209,6 +17266,7 @@ def delete_external_token(token_id: int, current_user: Dict[str, Any] = Depends(
     ok = db_manager.delete_external_api_token(token_id=token_id, user_id=current_user['user_id'])
     if not ok:
         raise HTTPException(status_code=404, detail="外部 API Token 不存在")
+    chat_event_hub.disconnect_external_token(current_user['user_id'], token_id)
     return {"success": True, "message": "外部 API Token 已删除"}
 
 
@@ -18185,6 +18243,42 @@ def get_external_order_delivery_status(
         ],
     }
 
+
+@app.get('/api/external/orders/count')
+def external_count_orders(
+    cookie_id: str = Query(...),
+    item_id: str = Query(...),
+    buyer_id: str = Query(...),
+    external_auth: Dict[str, Any] = Depends(require_external_token('orders:read')),
+):
+    """外部最小权限查询：统计某买家在某商品下的已付款有效订单数（排除待付款/处理中/退款中/已取消，防重复发货）。"""
+    from db_manager import db_manager
+
+    cookie_id = (cookie_id or '').strip()
+    item_id = (item_id or '').strip()
+    buyer_id = (buyer_id or '').strip()
+    if not cookie_id or not item_id or not buyer_id:
+        raise HTTPException(status_code=400, detail="cookie_id、item_id、buyer_id 不能为空")
+
+    user_id = external_auth['user_id']
+    cookie_info = db_manager.get_cookie_details(cookie_id)
+    if not cookie_info or cookie_info.get('user_id') != user_id:
+        raise HTTPException(status_code=403, detail="无权查询该账号的订单")
+
+    try:
+        order_count, quantity = db_manager.count_valid_orders_by_item_buyer(cookie_id, item_id, buyer_id)
+    except Exception as e:
+        logger.error(f"查询外部有效订单数失败: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="查询有效订单数失败")
+
+    return {
+        "success": True,
+        "cookie_id": cookie_id,
+        "item_id": item_id,
+        "buyer_id": buyer_id,
+        "order_count": order_count,
+        "quantity": quantity,
+    }
 
 @app.get('/api/external/delivery-requests/{delivery_request_id}')
 def get_external_delivery_request_status(

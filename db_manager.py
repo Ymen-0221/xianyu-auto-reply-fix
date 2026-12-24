@@ -8700,6 +8700,34 @@ Cookie数量: {cookie_count}
                 logger.error(f"获取订单信息失败: {order_id} - {e}")
                 return None
 
+    VALID_PAID_ORDER_STATUSES = (
+        'pending_ship',
+        'partial_success',
+        'partial_pending_finalize',
+        'shipped',
+        'completed',
+    )
+
+    def count_valid_orders_by_item_buyer(self, cookie_id: str, item_id: str, buyer_id: str):
+        """统计某买家在某商品下的已付款有效订单数（排除待付款/处理中/退款中/已取消/未知）。返回 (订单数, 总数量)。"""
+        placeholders = ', '.join(['?'] * len(self.VALID_PAID_ORDER_STATUSES))
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT COUNT(*), "
+                    "COALESCE(SUM(CASE WHEN CAST(quantity AS INTEGER) > 0 THEN CAST(quantity AS INTEGER) ELSE 1 END), 0) "
+                    "FROM orders WHERE cookie_id = ? AND item_id = ? AND buyer_id = ? "
+                    f"AND order_status IN ({placeholders}) "
+                    "AND (pre_refund_status IS NULL OR pre_refund_status = '')",
+                    (cookie_id, item_id, buyer_id, *self.VALID_PAID_ORDER_STATUSES),
+                )
+                row = cursor.fetchone()
+                return (int(row[0] or 0), int(row[1] or 0))
+            except Exception as e:
+                logger.error(f"统计有效订单数失败: {type(e).__name__}")
+                raise
+
     def get_order_pre_refund_status(self, order_id: str) -> str:
         """获取订单退款前状态，用于退款撤销时跨重启回退。"""
         with self.lock:
@@ -8745,19 +8773,32 @@ Cookie数量: {cookie_count}
 
         return None
 
-    def get_orders_by_cookie(self, cookie_id: str, limit: int = 100):
-        """根据Cookie ID获取订单列表"""
+    def get_orders_by_cookie(
+        self,
+        cookie_id: str,
+        limit: int = 100,
+        *,
+        by_platform_time: bool = False,
+        require_sid: bool = False,
+    ):
+        """订单管理按平台下单时间取最近订单，默认保留会话回退使用的入库顺序。"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                cursor.execute('''
+                where_clause = "cookie_id = ?"
+                if require_sid:
+                    where_clause += " AND sid IS NOT NULL AND TRIM(sid) != ''"
+                order_by = "created_at DESC"
+                if by_platform_time:
+                    order_by = "COALESCE(NULLIF(TRIM(platform_created_at), ''), created_at) DESC, created_at DESC"
+                cursor.execute(f'''
                 SELECT order_id, item_id, buyer_id, buyer_nick, sid, spec_name, spec_value,
                        spec_name_2, spec_value_2, quantity, amount, order_status,
                        platform_created_at, platform_paid_at, platform_completed_at,
                        is_rated, rated_at, rate_error,
                        is_red_flower, red_flower_at, red_flower_error, created_at, updated_at
-                FROM orders WHERE cookie_id = ?
-                ORDER BY created_at DESC LIMIT ?
+                FROM orders WHERE {where_clause}
+                ORDER BY {order_by} LIMIT ?
                 ''', (cookie_id, limit))
 
                 orders = []

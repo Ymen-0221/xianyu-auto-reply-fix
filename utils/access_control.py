@@ -103,6 +103,26 @@ class AccessControl:
             return bool(owner and (expected_owner is None or owner[0] == expected_owner)
                         and self.allows(owner[0], key))
 
+    def chat_stream_allowed(self, user_id, token_id, cookie_id=None):
+        """心跳检查功能和授权。转发消息时还要检查账号是否仍属于订阅者。"""
+        from utils.external_delivery import token_has_scope
+
+        with self.db.lock:
+            required = ('chat', 'external') if token_id is not None else ('chat',)
+            if not self.allows(user_id, *required):
+                return False
+            if cookie_id is not None and not self.db.conn.execute(
+                'SELECT 1 FROM cookies WHERE id=? AND user_id=?', (cookie_id, user_id)
+            ).fetchone():
+                return False
+            if token_id is None:
+                return True
+            row = self.db.conn.execute(
+                'SELECT status, scopes FROM external_api_tokens WHERE id=? AND user_id=?',
+                (token_id, user_id),
+            ).fetchone()
+            return bool(row and token_has_scope(dict(status=row[0], scopes=row[1]), 'messages:stream'))
+
     def directory(self):
         """列表只取账号、卡券计数，不加载账号凭据和卡券内容。"""
         with self.db.lock:
@@ -229,6 +249,8 @@ def required_features(method, path):
                 return {'reply'}
     if root == 'api/orders' and parts[-1] in ('deliver', 'confirm-retry'):
         return {'orders', 'delivery'}
+    if method == 'GET' and path == '/api/external/orders/count':
+        return {'external', 'orders'}
     if root == 'api/external' and parts[2] != 'token-info':
         return {'external', 'delivery', 'orders'}
     if root == 'api/chat':
