@@ -42,6 +42,7 @@
 | 账密登录进度与取消 | reply_server.py、utils/xianyu_slider_stealth.py、static/index.html、static/js/app.js、tests/test_password_login_feedback.py | 在隔离库与模拟 Chromium 页面核对桌面、窄屏、等待阶段、手动验证倒计时、取消后主动切换扫码、登录过期、网络中断、旧响应、保存与取消互斥、失败原因脱敏和弹窗。只显示既有人工验证等待时间，平台验证要求不变，不自动重交账密。无配置与数据库变更。 |
 | 确认收货后发券 | utils/{receipt_delivery,external_delivery,sku_delivery,order_detail_fetcher}.py、XianyuAutoAsync.py、db_manager.py、order_status_handler.py、order_event_hub.py、reply_server.py、static/index.html、static/js/{app,sku-delivery}.js、tests/test_{receipt_delivery,sku_delivery,structured_order_status_hotfix}.py | 隔离库模拟普通、简化、补偿发货与多件付款，覆盖无需物流、订单归属、真实解析器、缓存与冲突、退款、撤销、规则修改、库存预留、接口调用、重启、超时和并发去重。用离线 Chromium 验证新增、编辑、SKU 模拟与保存、移动端以及手动发货拦截。 |
 | 外部订单计数和异步聊天流 | utils/access_control.py、reply_server.py、tests/test_user_permissions.py、tests/test_order_list.py | 仅统计需订单与外部权限及 orders:read，无需授予发货。聊天流按渠道复核在线客服、外部授权、账号归属及 messages:stream，验证撤权、移交、吊销、队列积压和聊天字段隔离。核对补录排序与发券状态同屏。 |
+| 网关探测测试适配 | tests/test_publish_queue_and_retry.py | 上游 d00bd1f 将 IPv6 探测改为线程池内同步调用。模拟同步探测函数，检查强制 IPv4、全部失败降级、首次成功保留双栈，完成后清空探测缓存。 |
 
 ### 2026-12-24 同步上游主分支
 

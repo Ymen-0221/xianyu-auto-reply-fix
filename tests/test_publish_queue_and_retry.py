@@ -316,19 +316,22 @@ class PublishQueueAndRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('value="pending_retry"', html)
 
     async def test_detect_aiohttp_family_override_and_probe_fallback(self):
+        self.addCleanup(self.net_module.reset_ip_family_cache)
         self.net_module.reset_aiohttp_family_cache()
         with mock.patch.dict(os.environ, {"AIOHTTP_IP_FAMILY": "ipv4"}):
             self.assertEqual(await self.net_module.detect_aiohttp_family(), socket.AF_INET)
 
         self.net_module.reset_aiohttp_family_cache()
         with mock.patch.dict(os.environ, {"AIOHTTP_IP_FAMILY": ""}), \
-             mock.patch.object(self.net_module, "_probe_ipv6_host", new=mock.AsyncMock(return_value=False)):
+             mock.patch.object(self.net_module, "_probe_ipv6_host_sync", return_value=False) as probe:
             self.assertEqual(await self.net_module.detect_aiohttp_family(), socket.AF_INET)
+            self.assertEqual(probe.call_count, len(self.net_module._IPV6_PROBE_HOSTS))
 
         self.net_module.reset_aiohttp_family_cache()
         with mock.patch.dict(os.environ, {"AIOHTTP_IP_FAMILY": ""}), \
-             mock.patch.object(self.net_module, "_probe_ipv6_host", new=mock.AsyncMock(return_value=True)):
+             mock.patch.object(self.net_module, "_probe_ipv6_host_sync", return_value=True) as probe:
             self.assertEqual(await self.net_module.detect_aiohttp_family(), socket.AF_UNSPEC)
+            probe.assert_called_once()
 
 
 if __name__ == "__main__":
