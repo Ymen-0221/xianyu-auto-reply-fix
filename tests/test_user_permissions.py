@@ -348,7 +348,7 @@ class AccessTests(unittest.TestCase):
         from utils.static_assets import get_bundled_app_css
         static = self.root / 'static'
         html = (static / 'index.html').read_text(encoding='utf8')
-        html = re.sub(r'<script\b.*?</script>|<link\b[^>]*>', '', html, flags=re.S)
+        html = re.sub(r'<script\s+src=[^>]*></script>|<link\b[^>]*>', '', html, flags=re.S)
         hits = []
 
         def handle(route):

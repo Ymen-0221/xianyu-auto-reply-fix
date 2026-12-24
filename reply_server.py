@@ -2081,7 +2081,6 @@ def list_account_login_audit(page:int=1,page_size:int=50,success:Optional[bool]=
     return LoginAuditStore(db_manager).list_accounts(current_user['user_id'],page,page_size,success,keyword)
 
 
-# 验证token接口
 def _is_super_admin(user: Dict[str, Any]) -> bool:
     """只有系统内置管理员可查看关于页，授予管理权限不会同时获得该入口。"""
     return bool(user.get('is_admin') and user.get('username') == ADMIN_USERNAME)
@@ -2095,6 +2094,7 @@ def admin_about(current_user: Dict[str, Any] = Depends(require_admin)):
     return HTMLResponse(page.read_text(encoding='utf-8'), headers={'Cache-Control': 'private, no-store'})
 
 
+# 验证token接口
 @app.get('/verify')
 async def verify(user_info: Optional[Dict[str, Any]] = Depends(verify_token)):
     if user_info:
