@@ -5,6 +5,7 @@
     let current = null;
     window.hasFeature = key => !current || current.is_admin || current.permissions.includes(key);
     window.accessCanOpen = section => {
+        if (section === 'about') return current?.is_super_admin === true;
         if (!current) return true;
         if (['user-management', 'data-management', 'logs', 'risk-control-logs'].includes(section)) {
             return current.is_admin;
@@ -16,8 +17,12 @@
     window.syncAccessMenu = info => {
         if (!info.authenticated || !info.permissions) return;
         const changed = current && (current.is_admin !== info.is_admin ||
+            current.is_super_admin !== info.is_super_admin ||
             current.permissions.join() !== info.permissions.join());
         current = info;
+        document.querySelectorAll('[data-super-admin]').forEach(node => {
+            node.hidden = current.is_super_admin !== true;
+        });
         if (changed) {
             // 重新加载以清除失效的页面内容和先前用户可见的数据。
             location.reload();

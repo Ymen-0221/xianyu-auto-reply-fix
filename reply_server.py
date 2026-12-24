@@ -2082,12 +2082,26 @@ def list_account_login_audit(page:int=1,page_size:int=50,success:Optional[bool]=
 
 
 # 验证token接口
+def _is_super_admin(user: Dict[str, Any]) -> bool:
+    """只有系统内置管理员可查看关于页，授予管理权限不会同时获得该入口。"""
+    return bool(user.get('is_admin') and user.get('username') == ADMIN_USERNAME)
+
+
+@app.get('/admin/about', response_class=HTMLResponse)
+def admin_about(current_user: Dict[str, Any] = Depends(require_admin)):
+    if not _is_super_admin(current_user):
+        raise HTTPException(status_code=403, detail="仅超级管理员可查看")
+    page = Path(__file__).resolve().parent / 'templates' / 'about.html'
+    return HTMLResponse(page.read_text(encoding='utf-8'), headers={'Cache-Control': 'private, no-store'})
+
+
 @app.get('/verify')
 async def verify(user_info: Optional[Dict[str, Any]] = Depends(verify_token)):
     if user_info:
         return {
             "permissions": user_info['permissions'],
             "menu_permissions": MENUS,
+            "is_super_admin": _is_super_admin(user_info),
             "authenticated": True,
             "user_id": user_info['user_id'],
             "username": user_info['username'],

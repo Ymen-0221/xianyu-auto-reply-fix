@@ -323,6 +323,90 @@ class AccessTests(unittest.TestCase):
             self.assertIn('暂无最近的模型请求', page.text_content('#memoryContent'))
             browser.close()
 
+    def test_about_requires_builtin_admin(self):
+        for path in ('/admin', '/static/index.html'):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('about-donate-card', response.text)
+        self.assertEqual(self.client.get('/admin/about').status_code, 401)
+        for promoted in (False, True):
+            self.db.update_user_admin_status(self.uid, promoted)
+            info = self.client.get('/verify', headers=self.seller).json()
+            self.assertEqual(info['is_admin'], promoted)
+            self.assertFalse(info['is_super_admin'])
+            self.assertEqual(self.client.get('/admin/about', headers=self.seller).status_code, 403)
+        self.assertTrue(self.client.get('/verify', headers=self.admin).json()['is_super_admin'])
+        response = self.client.get('/admin/about', headers=self.admin)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('no-store', response.headers['cache-control'])
+        self.assertIn('关于本项目', response.text)
+        self.assertEqual(response.text.count('data:image/png;base64,'), 2)
+
+    def test_browser_about_menu_and_shortcut_follow_identity(self):
+        import re
+        from playwright.sync_api import sync_playwright
+        from utils.static_assets import get_bundled_app_css
+        static = self.root / 'static'
+        html = (static / 'index.html').read_text(encoding='utf8')
+        html = re.sub(r'<script\b.*?</script>|<link\b[^>]*>', '', html, flags=re.S)
+        hits = []
+
+        def handle(route):
+            path = route.request.url.removeprefix('http://access.test')
+            if path == '/':
+                return route.fulfill(content_type='text/html', body=html)
+            if path == '/admin/about':
+                hits.append(path)
+                res = self.client.get(path, headers={'Authorization': route.request.headers.get('authorization', '')})
+                return route.fulfill(status=res.status_code, content_type='text/html', body=res.text)
+            return route.fulfill(status=404)
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=['--no-sandbox'])
+            for auth, promoted, allowed in [(self.seller, False, False), (self.seller, True, False),
+                                            (self.admin, False, True)]:
+                self.db.update_user_admin_status(self.uid, promoted)
+                info = self.client.get('/verify', headers=auth).json()
+                page = browser.new_page()
+                page.set_default_timeout(5000)
+                page.route('**/*', handle)
+                page.goto('http://access.test/')
+                page.add_style_tag(path=static / 'lib/bootstrap/bootstrap.min.css')
+                page.add_style_tag(content=get_bundled_app_css(static).content.decode('utf8'))
+                page.add_script_tag(path=static / 'lib/bootstrap/bootstrap.bundle.min.js')
+                page.add_script_tag(path=static / 'js/app.js')
+                page.add_script_tag(path=static / 'js/user-permissions.js')
+                menu = page.locator('#sidebar [data-menu-id="about"]')
+                shortcut = page.locator('.sponsor-pill')
+                self.assertTrue(menu.is_hidden() and shortcut.is_hidden())
+                self.assertFalse(page.evaluate("accessCanOpen('about')"))
+                page.evaluate("""info => {
+                    localStorage.setItem('auth_token', info.username);
+                    showToast = () => {};
+                    syncAccessMenu(info);
+                    menuSettings = {about: true};
+                    menuOrder = ['about', 'dashboard'];
+                    applyMenuSettings();
+                    initMenuManagement();
+                }""", info)
+                for reset in (False, True):
+                    if reset:
+                        page.evaluate('menuSettings = {}; menuOrder = []; applyMenuSettings(); initMenuManagement()')
+                    self.assertEqual(menu.is_visible(), allowed)
+                    self.assertEqual(shortcut.is_visible(), allowed)
+                    self.assertEqual(page.locator('#menu-about').count(), int(allowed))
+                    self.assertTrue(page.locator('#sidebar [data-menu-id="system-settings"]').is_visible())
+                if allowed:
+                    menu.locator('a').click()
+                    page.locator('#about-section.active .about-donate-card').wait_for()
+                else:
+                    page.evaluate("showSection('about')")
+                    self.assertTrue(page.locator('#about-section').is_hidden())
+                    self.assertTrue(page.locator('#dashboard-section').is_visible())
+                page.close()
+            browser.close()
+        self.assertEqual(hits, ['/admin/about'])
+
     def test_browser_group_editor_and_override(self):
         from playwright.sync_api import sync_playwright
         static = self.root / 'static'

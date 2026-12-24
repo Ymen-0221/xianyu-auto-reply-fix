@@ -138,8 +138,27 @@ const LOADING_SHOW_DELAY = 120;
 // ================================
 // 通用功能 - 菜单切换和导航
 // ================================
+function canOpenSection(sectionName) {
+    return window.accessCanOpen ? window.accessCanOpen(sectionName) : sectionName !== 'about';
+}
+
+async function loadAboutSection(section) {
+    const token = getAuthToken();
+    section.textContent = '正在加载…';
+    try {
+        const response = await fetch(`${apiBase}/admin/about`, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!response.ok) throw new Error();
+        const html = await response.text();
+        if (token === getAuthToken() && canOpenSection('about')) section.innerHTML = html;
+    } catch {
+        section.textContent = '无法加载关于页面，请刷新后重试。';
+    }
+}
+
 function showSection(sectionName) {
-    if (window.accessCanOpen && !window.accessCanOpen(sectionName)) {
+    if (!canOpenSection(sectionName)) {
         showToast('该功能未开通，请联系管理员', 'warning');
         return;
     }
@@ -248,6 +267,9 @@ function showSection(sectionName) {
                 loadCookieFilterOptions();
             }
         }, 100);
+        break;
+    case 'about':
+        loadAboutSection(targetSection);
         break;
     case 'user-management':  // 【用户管理菜单】
         loadUserManagement();
@@ -11293,7 +11315,7 @@ function initMenuManagement() {
 
     const sortedItems = getSortedMenuItems();
 
-    container.innerHTML = sortedItems.filter(item => !window.accessCanOpen || window.accessCanOpen(item.id)).map(item => `
+    container.innerHTML = sortedItems.filter(item => canOpenSection(item.id)).map(item => `
         <div class="menu-sort-item" draggable="true" data-menu-id="${item.id}">
             <span class="drag-handle">
                 <i class="bi bi-grip-vertical"></i>
