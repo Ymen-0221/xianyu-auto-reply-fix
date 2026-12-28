@@ -2206,13 +2206,18 @@ class OrderDetailFetcher:
                 ('pending_payment', ['修改价格', '等待付款']),
             ]
 
-        if re.search(r'(?:等待|提醒|待|请|等候)买家确认收货', normalized_text):
-            normalized_text = normalized_text.replace('买家确认收货', '买家收货')
         matched_statuses: Dict[str, list] = {}
         for status, patterns in status_patterns:
             matched_patterns = [pattern for pattern in patterns if pattern in normalized_text]
             if matched_patterns:
                 matched_statuses[status] = matched_patterns
+
+        # 保留原文，避免把“待买家确认收货”改写成无法匹配的“待买家收货”。
+        waiting = re.search(r'(?:等待|提醒|待|请|等候)买家确认收货', normalized_text)
+        if waiting and source in ('generic', 'selector', 'body'):
+            matched_statuses.setdefault('shipped', [waiting.group()])
+            # 页面可能同时展示下一步“交易成功”，不能据此提前完成订单。
+            matched_statuses.pop('completed', None)
 
         if source == 'button_group':
             completed_signals = []

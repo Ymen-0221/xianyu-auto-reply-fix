@@ -72,6 +72,10 @@ class StructuredOrderStatusTests(unittest.TestCase):
                 '待买家确认收货',
                 '等待买家确认收货',
                 '你已发货，请等待买家确认收货',
+                '提醒买家确认收货',
+                '等候买家确认收货',
+                '请买家确认收货',
+                '待买家确认收货 下一步：交易成功',
             ):
                 with self.subTest(source=source, text=text):
                     self.assertEqual(self.parser._extract_status_from_text(text, source=source), 'shipped')
