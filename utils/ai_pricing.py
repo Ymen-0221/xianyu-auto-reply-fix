@@ -6,7 +6,7 @@ import unicodedata
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from utils.ai_item_context import _price
+from utils.ai_item_context import _price, cached_sku_groups
 
 
 def key(text):
@@ -53,21 +53,24 @@ def validate(offers):
 
 def snapshot(db, account, item):
     with db.lock:
-        row = db.conn.execute('''SELECT c.user_id,i.is_multi_spec,i.item_detail,k.specs,k.prices
+        row = db.conn.execute('''SELECT c.user_id,i.is_multi_spec,i.item_detail,k.specs,k.prices,i.sku_specs_json
             FROM cookies c JOIN item_info i ON i.cookie_id=c.id AND i.item_id=?
             LEFT JOIN sku_catalog k ON k.owner=c.user_id AND k.account=c.id AND k.item=i.item_id
             WHERE c.id=?''',(item,account)).fetchone()
-    return tuple(row) if row else (None,False,None,None,None)
+    return tuple(row) if row else (None,False,None,None,None,None)
 
 
 def catalog(db, account, item, owner=None):
     """Scope includes the owner. Unlabelled prices and unrecognized monetary units are unknown."""
     from utils.sku_delivery import collect_payload
-    uid,multi,detail,specs,prices = snapshot(db,account,item)
+    uid,multi,detail,specs,prices,cached = snapshot(db,account,item)
     if not uid or (owner is not None and uid!=owner) or not db.access.allows(uid,'items','ai'):
         return bool(multi or specs), []
     # A legacy name-only cache can be completed only by the same full property/value pair.
     detail_rows = collect_payload(detail,item,trusted=True,priced=True)
+    # 与上下文展示共用同一份商品缓存。只在详情缺失时补充，不能覆盖已核实报价。
+    if not detail_rows:
+        detail_rows = [(group, price) for group, price, _ in cached_sku_groups(cached)]
     if specs:
         try:
             groups = json.loads(specs)

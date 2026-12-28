@@ -190,6 +190,16 @@ class ReceiptDeliveryTests(IsolatedDatabaseMixin, unittest.TestCase):
         self.assertIn('reserve-0',str(self.live._send_delivery_steps.await_args))
         self.assertEqual(self.db.get_delivery_rule_by_id(self.rule)['delivery_times'],2)
 
+    def test_log_for_item_rule_without_keyword_respects_owner(self):
+        for uid in (self.owner, self.other):
+            self.db.create_delivery_log(user_id=uid, rule_id=self.rule, item_id='A')
+        row = self.db.get_recent_delivery_logs(self.owner)[0]
+        self.assertEqual(row['rule_item_id'], 'A')
+        self.assertEqual(row['card_name'], '月卡库存')
+        other = self.db.get_recent_delivery_logs(self.other)[0]
+        for field in ('rule_description', 'card_name', 'rule_item_id'):
+            self.assertIsNone(other[field])
+
     def test_recheck_ordinary_sku_binding_before_release(self):
         self.db.update_item_multi_spec_status('shop', 'A', True)
         self.order(spec_name='套餐类型', spec_value='月卡')

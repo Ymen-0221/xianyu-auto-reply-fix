@@ -90,15 +90,55 @@ def extract_sku_rows(value):
     return rows
 
 
+def cached_sku_groups(value):
+    items = value
+    if isinstance(value, str):
+        try:
+            items = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(items, list):
+        return []
+    rows = []
+    for item in items[:50]:
+        if not isinstance(item, dict) or item.get('source') not in (None, '', 'cache'):
+            continue
+        pairs = []
+        n1 = str(item.get('spec_name') or '').strip()
+        v1 = str(item.get('spec_value') or '').strip()
+        if not n1 or not v1:
+            continue
+        pairs.append(dict(name=n1, value=v1))
+        n2 = str(item.get('spec_name_2') or '').strip()
+        v2 = str(item.get('spec_value_2') or '').strip()
+        if n2 or v2:
+            if not n2 or not v2:
+                continue
+            pairs.append(dict(name=n2, value=v2))
+        rows.append((pairs, _price(item.get('price')), _quantity(item.get('quantity'))))
+    return rows
+
+
+def extract_sku_specs_json_rows(value):
+    return [
+        {'spec': ' / '.join(f"{p['name']}: {p['value']}" for p in group)[:300],
+         'price': price, 'quantity': quantity}
+        for group, price, quantity in cached_sku_groups(value)
+    ]
+
+
 def build_ai_item_info(raw):
     raw = raw or {}
     detail = raw.get('item_detail')
+    sku_rows = extract_sku_rows(detail)
+    if not sku_rows:
+        sku_rows = extract_sku_specs_json_rows(raw.get('sku_specs_json'))
     return {
         'title': str(raw.get('item_title') or '未知商品')[:200],
         'price': raw.get('item_price') if raw.get('item_price') not in (None, '') else '未知',
         'desc': readable_description(detail, raw.get('item_description')),
         'ai_prompt': str(raw.get('ai_prompt') or '')[:4000],
-        'sku_rows': extract_sku_rows(detail),
+        'sku_rows': sku_rows,
         'is_multi_spec': bool(raw.get('is_multi_spec')),
     }
 

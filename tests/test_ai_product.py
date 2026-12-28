@@ -159,6 +159,29 @@ class ProductTests(IsolatedDatabaseMixin,unittest.TestCase):
                                  (json.dumps({'items':False}),self.owner))
         self.assertEqual(self.client.post(query,json=payload).status_code,403)
 
+    def test_cached_variant_quotes_preserve_scope_and_precedence(self):
+        from utils import ai_pricing as price, sku_delivery as sku
+        cached = [dict(spec_name='版本', spec_value=name, price=value)
+                  for name, value in [('内购', '188.00'), ('后台', '388.00')]]
+        cached.append(dict(spec_name='版本', spec_value='历史', source='orders', price='1'))
+        self.assertTrue(self.db.update_item_sku_specs('shop', 'A', cached))
+        query = self.path.replace('config', 'quote')
+        def ask(question, prices=None):
+            return self.client.post(query, json=dict(prices=prices or [], question=question)).json()['reply']
+        self.assertEqual(ask('后台多少钱'), '后台 388 元。')
+        self.assertEqual(ask('188是后台价格吗'), '188 元对应内购，后台是 388 元。')
+        self.assertEqual(ask('后台多少钱', [dict(name='后台', price='398')]), '后台 398 元。')
+        self.assertEqual(len(price.catalog(self.db, 'shop', 'A')[1]), 2)
+        self.assertFalse(price.catalog(self.db, 'second', 'A')[1])
+        self.assertFalse(price.catalog(self.db, 'shop', 'A', self.other)[1])
+        prior = product.stamp(self.db, 'shop', 'A')
+        cached[1]['price'] = '368.00'
+        self.db.update_item_sku_specs('shop', 'A', cached)
+        self.assertNotEqual(prior, product.stamp(self.db, 'shop', 'A'))
+        self.assertEqual(ask('后台多少钱'), '后台 368 元。')
+        sku.remember(self.db, 'shop', 'A', [([dict(name='版本', value='后台')], '418')], priced=True)
+        self.assertEqual(ask('后台多少钱'), '后台 418 元。')
+
     def test_catalog_price_fields_scope_conflicts_and_backup(self):
         from utils import ai_pricing as price, sku_delivery as sku
         details={'data':{'itemId':'A','skuInfo':{'skuList':[
