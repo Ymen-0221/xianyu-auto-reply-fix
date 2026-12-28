@@ -190,6 +190,29 @@ class ReceiptDeliveryTests(IsolatedDatabaseMixin, unittest.TestCase):
         self.assertIn('reserve-0',str(self.live._send_delivery_steps.await_args))
         self.assertEqual(self.db.get_delivery_rule_by_id(self.rule)['delivery_times'],2)
 
+    def test_recheck_ordinary_sku_binding_before_release(self):
+        self.db.update_item_multi_spec_status('shop', 'A', True)
+        self.order(spec_name='套餐类型', spec_value='月卡')
+        monthly = dict(item_id='A', spec_name='套餐类型', spec_value='月卡')
+        yearly = dict(monthly, spec_value='年卡')
+        def change(*entries):
+            self.assertTrue(self.db.update_delivery_rule(
+                self.rule, user_id=self.owner, spec_rules=list(entries)))
+        change(yearly, monthly)
+        self.assertEqual(self.pay()['outcome'], 'pending')
+        self.live.auto_confirm.assert_awaited_once()
+        self.live._send_delivery_steps.assert_not_awaited()
+        self.complete()
+        change(yearly, dict(monthly, item_id='B'))
+        self.poll()
+        self.assertEqual(self.job()['state'], 'blocked')
+        self.live._send_delivery_steps.assert_not_awaited()
+        change(monthly)
+        self.poll()
+        self.assertEqual(self.job()['state'], 'done')
+        self.live._send_delivery_steps.assert_awaited_once()
+        self.assertIn('synthetic-0', str(self.live._send_delivery_steps.await_args))
+
     def test_sku_specific_delay_and_revoke(self):
         self.cfg.rows[1].trigger='after_receipt'
         sku.save(self.db,self.scope,self.cfg)

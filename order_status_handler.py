@@ -295,6 +295,10 @@ class OrderStatusHandler:
             '[你已发货]': 'shipped',
             '你已发货': 'shipped',
             '[你已发货，请等待买家确认收货]': 'shipped',
+            '你已发货，请等待买家确认收货': 'shipped',
+            '已发货，待买家确认收货': 'shipped',
+            '待买家确认收货': 'shipped',
+            '等待买家确认收货': 'shipped',
             '[我已付款，等待你发货]': 'pending_ship',
             '[已付款，待发货]': 'pending_ship',
             '[买家已付款]': 'pending_ship',
@@ -324,14 +328,18 @@ class OrderStatusHandler:
             return 'refund_cancelled'
         if '退款中' in normalized or '退货退款' in normalized or '退款关闭' in normalized:
             return 'refunding'
-        if re.search(r'(?:等待|等候|待|提醒|请)买家确认收货', normalized):
+        if re.search(r'(?:等候|提醒|请)买家确认收货', normalized) or any(
+            marker in normalized
+            for marker in ('待买家确认收货', '等待买家确认收货', '请等待买家确认收货', '已发货_卖家', '等待买家收货')
+        ):
             return 'shipped'
-        if '买家确认收货' in normalized or '买家已确认收货' in normalized or normalized == '交易完成':
+        if normalized in ('交易完成', '买家确认收货') or any(
+            marker in normalized
+            for marker in ('买家已确认收货', '买家确认收货，交易成功', '已确认收货，交易成功', '交易成功')
+        ):
             return 'completed'
         if '快给ta一个评价吧' in normalized:
             return 'completed'
-        if '已发货_卖家' in normalized or '等待买家收货' in normalized:
-            return 'shipped'
         if '付款完成待发货' in normalized or 'trade_paid_done_seller' in lowered:
             return 'pending_ship'
         if '已拍下_未付款' in normalized or '1_not_pay_seller' in lowered:

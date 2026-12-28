@@ -6,6 +6,7 @@ import time
 from loguru import logger
 
 from utils import order_shipping, sku_delivery
+from utils.delivery_spec import find_matching_spec_entry, split_bound_item_ids
 
 MODE = 'after_receipt'
 LABELS = {
@@ -136,7 +137,18 @@ def current_binding(db, job, order):
         rule, _ = sku_delivery.build_rule(db, scope, pairs)
     else:
         rule = db.get_delivery_rule_by_id(job['rule_id'],job['owner']) if job['rule_id'] else None
-        if rule and rule.get('item_id') and job['item'] not in rule['item_id'].splitlines() and not rule.get('keyword'):
+        if not rule:
+            return False
+        bound = split_bound_item_ids(rule.get('item_id'))
+        if bound and job['item'] not in bound and not rule.get('keyword'):
+            return False
+        # 付款后规则仍可编辑，发券前按原订单再次核对当前生效的规格。
+        entries = rule.get('spec_rules')
+        if entries and not find_matching_spec_entry(
+            entries, spec_name=order.get('spec_name'), spec_value=order.get('spec_value'),
+            spec_name_2=order.get('spec_name_2'), spec_value_2=order.get('spec_value_2'),
+            target_item_id=job['item'], bound_item_ids=bound or [job['item']],
+        ):
             return False
     return bool(rule and rule.get('enabled',True) and rule['card_id'] == job['card_id']
                 and rule['card_type'] == job['kind'] and rule['trigger_mode'] == MODE)

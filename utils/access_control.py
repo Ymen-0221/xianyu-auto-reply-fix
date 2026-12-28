@@ -214,7 +214,7 @@ MODULE_ROUTES = {
     'publish': 'product-materials publish-logs product-publish item-publish api/auto-relist',
     'orders': 'api/orders api/sales api/auto-comment api/auto-red-flower api/task-logs',
     'reply': 'keywords keywords-with-item-id keywords-with-type keywords-import keywords-export default-replies itemReplays item-reply xianyu debug',
-    'ai': 'ai-reply-settings ai-config-presets ai-reply-test',
+    'ai': 'ai-reply-settings ai-config-presets ai-reply-test ai-reply-models',
     'filters': 'api/message-filters',
     'cards': 'cards',
     'delivery': 'delivery-rules delivery-logs api/external-delivery-requests',
@@ -264,6 +264,8 @@ def required_features(method, path):
             return {'chat', 'ai'}
     if root == 'api/ai-product':
         return {'items','ai','chat'} if parts[-1] in ('followups','finish') else {'items','ai'}
+    if root == 'delivery-rules' and len(parts) > 1 and parts[1] == 'item-specs':
+        return {'delivery', 'items'}
     if root == 'api/sku-delivery':
         return {'items','delivery','cards'}
     if root == 'items' and parts[-1] == 'multi-quantity-delivery':

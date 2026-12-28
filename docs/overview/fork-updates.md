@@ -44,6 +44,15 @@
 | 确认收货后发券 | utils/{receipt_delivery,external_delivery,sku_delivery,order_detail_fetcher}.py、XianyuAutoAsync.py、db_manager.py、order_status_handler.py、order_event_hub.py、reply_server.py、static/index.html、static/js/{app,sku-delivery}.js、tests/test_{receipt_delivery,sku_delivery,structured_order_status_hotfix}.py | 隔离库模拟普通、简化、补偿发货与多件付款，覆盖无需物流、订单归属、真实解析器、缓存与冲突、退款、撤销、规则修改、库存预留、接口调用、重启、超时和并发去重。用离线 Chromium 验证新增、编辑、SKU 模拟与保存、移动端以及手动发货拦截。 |
 | 外部订单计数和异步聊天流 | utils/access_control.py、reply_server.py、tests/test_user_permissions.py、tests/test_order_list.py | 仅统计需订单与外部权限及 orders:read，无需授予发货。聊天流按渠道复核在线客服、外部授权、账号归属及 messages:stream，验证撤权、移交、吊销、队列积压和聊天字段隔离。核对补录排序与发券状态同屏。 |
 | 网关探测测试适配 | tests/test_publish_queue_and_retry.py | 上游 d00bd1f 将 IPv6 探测改为线程池内同步调用。模拟同步探测函数，检查强制 IPv4、全部失败降级、首次成功保留双栈，完成后清空探测缓存。 |
+| 上游 SKU 规则与权限适配 | utils/{access_control,receipt_delivery,relist_store}.py、tests/test_{user_permissions,receipt_delivery,delivery_rule_spec_binding}.py、tests/run_isolated.py | 验证模型发现需要 AI 权限，规格缓存与刷新同时要求商品和发货权限。普通规则可多选规格，收货后发券前重新校验商品和规格，规则不匹配暂停，恢复后仅发一次。严格 SKU 不回退。隔离测试采用随机临时管理员口令，初始化专测自行覆盖。 |
+
+### 2026-12-28 同步上游主分支
+
+从自有 da39194 合入上游 c537c25，共同基点 2f85e7c。纳入 v2.2.2 和其后的安全修复。保留只读检查、权限隔离、内置管理员专属关于入口、登录进度、AI 记忆与报价、发货前收货信息和发券队列等全部定制。
+
+- 普通发货规则通过商品配置规格。启动时幂等新增 `delivery_rules.spec_rules_json` 和 `item_info.sku_specs_json`，旧卡券规格迁入普通规则，显式清空的配置不重复迁移。严格 SKU 绑定优先，续售时分别继承绑定。等待、提醒买家确认收货的状态不能作为发券证据。
+- 新增站点名称、图标与主题，品牌图片存放在 `data/branding/`，与数据一起备份。既有管理员密码不重置。无运行依赖和监听配置变更。
+- 发布前停服备份并验证数据库、配置、上传与浏览器状态。回退前保留最新状态，暂停相关自动发货，核对新增规格、旧卡券对应关系和待发券订单。旧版无法读取规则上的新规格，须先隔离验证等效映射再恢复发货，禁止覆盖增量数据。
 
 ### 2026-12-24 同步上游主分支
 

@@ -131,6 +131,23 @@ class AccessTests(unittest.TestCase):
             self.db.update_user_admin_status(self.uid, admin)
             self.assertEqual(self.client.get('/admin/users', headers=self.seller).status_code, code)
 
+    def test_model_discovery_and_sku_routes_enforce_live_permissions(self):
+        group = self.create('delivery')
+        self.assign(group)
+        path = '/delivery-rules/item-specs'
+        with mock.patch.object(self.server.ai_reply_engine, 'list_models', return_value={'models': []}) as fetch:
+            self.assertEqual(self.client.post('/ai-reply-models', headers=self.seller, json={}).status_code, 403)
+            fetch.assert_not_called()
+            self.assign(group, ai=True)
+            self.assertEqual(self.client.post('/ai-reply-models', headers=self.seller, json={}).status_code, 200)
+            fetch.assert_called_once()
+        for overrides in ({}, {'items': True, 'delivery': False}):
+            self.assign(group, **overrides)
+            self.assertEqual(self.client.get(path, headers=self.seller).status_code, 403)
+            self.assertEqual(self.client.post(path + '/A/refresh', headers=self.seller).status_code, 403)
+        self.assign(group, items=True)
+        self.assertEqual(self.client.get(path, headers=self.seller).status_code, 200)
+
     def test_external_and_automatic_revocation(self):
         token = self.db.create_external_api_token(self.uid, 'example', ['products:read'])['token']
         headers = {'Authorization': 'Bearer ' + token}

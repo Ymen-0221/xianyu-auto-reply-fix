@@ -4,6 +4,7 @@ from contextlib import ExitStack, chdir
 import os
 from pathlib import Path
 import sys
+import secrets
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +23,8 @@ def main():
             'DB_PATH': str(Path(directory) / 'tests.db'),
             'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode(),
             'SQL_LOG_ENABLED': 'false',
+            # 独立临时库不输出首次登录口令。管理员初始化专测自行覆盖此值。
+            'ADMIN_PASSWORD': secrets.token_urlsafe(32),
         }))
         isolation.enter_context(mock.patch.object(logger, '_log'))
         isolation.enter_context(mock.patch('file_log_collector.setup_file_logging'))

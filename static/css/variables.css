@@ -5,56 +5,109 @@
     --primary-color: #4f46e5;
     --primary-hover: #4338ca;
     --primary-light: #6366f1;
+    --bs-primary: var(--primary-color);
+    --bs-link-color: var(--primary-color);
+    --bs-link-hover-color: var(--primary-hover);
     --secondary-color: #6b7280;
     --success-color: #10b981;
     --danger-color: #ef4444;
     --warning-color: #f59e0b;
     --light-color: #f9fafb;
-    --dark-color: #1f2937;
+    --dark-color: #111827;
     --border-color: #e5e7eb;
-    --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
-    --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-    --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+    --border-subtle: #eef0f4;
+    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-md: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+    --shadow-lg: 0 8px 24px rgba(15, 23, 42, 0.07);
 
-    /* 暗色模式变量 */
-    --bg-color: #f8fafc;
+    /* 方向 A · 极简中性亮色语义变量 */
+    --bg-color: #f6f7f9;
     --bg-secondary: #ffffff;
-    --text-color: #1f2937;
+    --surface-subtle: #f8fafc;
+    --surface-hover: #f3f4f6;
+    --text-color: #111827;
     --text-secondary: #6b7280;
     --card-bg: #ffffff;
     --input-bg: #ffffff;
     --input-border: #d1d5db;
-    --table-stripe: rgba(0, 0, 0, 0.02);
+    --table-header-bg: #f8fafc;
+    --table-header-color: #475569;
+    --table-stripe: rgba(15, 23, 42, 0.018);
+    --table-hover-bg: #f9fafb;
     --modal-bg: #ffffff;
+
+    /* 中性侧边栏变量（仅激活胶囊与图标跟随主题色） */
+    --sidebar-bg: #ffffff;
+    --sidebar-border: #e5e7eb;
+    --sidebar-brand: #111827;
+    --sidebar-text: #4b5563;
+    --sidebar-muted: #9ca3af;
+    --sidebar-hover-bg: #f3f4f6;
+    --sidebar-hover-text: #111827;
+    --sidebar-active-bg: color-mix(in srgb, var(--primary-color) 10%, transparent);
+    --sidebar-active-text: var(--primary-color);
+    --sidebar-active-icon: var(--primary-color);
+    --sidebar-toggle-bg: #f3f4f6;
+    --sidebar-toggle-text: #4b5563;
   }
 
-  /* 暗色模式 */
+  /* 方向 A · 极简深炭暗色语义变量 */
   [data-theme="dark"] {
-    --bg-color: #0f172a;
-    --bg-secondary: #1e293b;
+    color-scheme: dark;
+    --bg-color: #0c1017;
+    --bg-secondary: #141a24;
+    --surface-subtle: #1a2230;
+    --surface-hover: rgba(148, 163, 184, 0.09);
     --text-color: #f1f5f9;
-    --text-secondary: #94a3b8;
-    --card-bg: #1e293b;
-    --input-bg: #334155;
-    --input-border: #475569;
-    --border-color: #334155;
-    --light-color: #1e293b;
+    --text-secondary: #8b98ad;
+    --card-bg: #141a24;
+    --input-bg: #10151f;
+    --input-border: #2c384d;
+    --border-color: #242e3f;
+    --border-subtle: #1f2837;
+    --light-color: #141a24;
     --dark-color: #f1f5f9;
+    --table-header-bg: #18202d;
+    --table-header-color: #94a3b8;
     --table-stripe: rgba(255, 255, 255, 0.02);
-    --modal-bg: #1e293b;
-    --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.3);
-    --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4), 0 2px 4px -1px rgba(0, 0, 0, 0.3);
-    --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.4), 0 4px 6px -2px rgba(0, 0, 0, 0.3);
+    --table-hover-bg: rgba(148, 163, 184, 0.06);
+    --modal-bg: #141a24;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-md: 0 2px 10px rgba(0, 0, 0, 0.28);
+    --shadow-lg: 0 10px 28px rgba(0, 0, 0, 0.38);
+
+    --sidebar-bg: #10151f;
+    --sidebar-border: #1e2736;
+    --sidebar-brand: #f8fafc;
+    --sidebar-text: #94a3b8;
+    --sidebar-muted: #64748b;
+    --sidebar-hover-bg: rgba(148, 163, 184, 0.09);
+    --sidebar-hover-text: #f1f5f9;
+    --sidebar-active-bg: color-mix(in srgb, var(--primary-color) 20%, transparent);
+    --sidebar-active-text: #ffffff;
+    --sidebar-active-icon: color-mix(in srgb, var(--primary-color) 55%, #ffffff);
+    --sidebar-toggle-bg: rgba(148, 163, 184, 0.12);
+    --sidebar-toggle-text: #cbd5e1;
   }
 
   body {
-    font-family: 'Inter', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Inter', 'Segoe UI', sans-serif;
     background: var(--bg-color);
     color: var(--text-color);
     min-height: 100vh;
     padding: 0;
     margin: 0;
-    transition: background-color 0.3s ease, color 0.3s ease;
+    transition: background-color 0.22s ease, color 0.22s ease;
+  }
+
+  .form-check-input:checked {
+    background-color: var(--primary-color);
+    border-color: var(--primary-color);
+  }
+
+  .form-check-input:focus {
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 20%, transparent);
   }
 
   /* 暗色模式下的通用样式覆盖 */
@@ -77,12 +130,23 @@
     color: var(--text-color);
   }
 
+  [data-theme="dark"] .form-select {
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23cbd5e1' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+  }
+
   [data-theme="dark"] .form-control::placeholder {
     color: var(--text-secondary);
   }
 
   [data-theme="dark"] .table {
     color: var(--text-color);
+    --bs-table-bg: var(--card-bg);
+    --bs-table-color: var(--text-color);
+    --bs-table-border-color: var(--border-color);
+    --bs-table-striped-bg: var(--table-stripe);
+    --bs-table-striped-color: var(--text-color);
+    --bs-table-hover-bg: var(--table-hover-bg);
+    --bs-table-hover-color: var(--text-color);
   }
 
   [data-theme="dark"] .table > :not(caption) > * > * {
@@ -91,8 +155,21 @@
     color: var(--text-color);
   }
 
+  [data-theme="dark"] .table > thead > tr > th,
+  [data-theme="dark"] .table thead th,
+  [data-theme="dark"] .table-light th {
+    background-color: var(--table-header-bg) !important;
+    color: var(--table-header-color) !important;
+    border-bottom: 1px solid var(--border-color);
+  }
+
   [data-theme="dark"] .table-striped > tbody > tr:nth-of-type(odd) > * {
     background-color: var(--table-stripe);
+  }
+
+  [data-theme="dark"] .table-hover > tbody > tr:hover > * {
+    background-color: var(--table-hover-bg);
+    color: var(--text-color);
   }
 
   [data-theme="dark"] .modal-content {
@@ -251,8 +328,19 @@
   /* 暗色模式下的卡片标题和文字 */
   [data-theme="dark"] .card-title,
   [data-theme="dark"] .card-text,
-  [data-theme="dark"] .card-header,
   [data-theme="dark"] .card-body {
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .card-header {
+    background-color: var(--card-bg);
+    border-bottom-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .card-footer {
+    background-color: var(--bg-secondary);
+    border-top-color: var(--border-color);
     color: var(--text-color);
   }
 
@@ -305,6 +393,79 @@
     color: #6ee7b7;
   }
 
+  [data-theme="dark"] .alert-light {
+    background-color: var(--surface-subtle);
+    border-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  /* 暗色模式下的分页与次级按钮对比度 */
+  [data-theme="dark"] .pagination .page-link {
+    background-color: var(--card-bg);
+    border-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .pagination .page-link:hover {
+    background-color: var(--surface-subtle);
+    border-color: var(--input-border);
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] .pagination .page-item.active .page-link {
+    background-color: var(--primary-color);
+    border-color: var(--primary-color);
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] .pagination .page-item.disabled .page-link {
+    background-color: rgba(15, 23, 42, 0.45);
+    border-color: var(--border-color);
+    color: var(--text-secondary);
+  }
+
+  [data-theme="dark"] .btn-outline-secondary {
+    color: #cbd5e1;
+    border-color: #64748b;
+  }
+
+  [data-theme="dark"] .btn-outline-secondary:hover {
+    color: #ffffff;
+    background-color: #475569;
+    border-color: #64748b;
+  }
+
+  [data-theme="dark"] .btn-outline-dark {
+    color: #e2e8f0;
+    border-color: #64748b;
+  }
+
+  [data-theme="dark"] .btn-outline-dark:hover {
+    color: #ffffff;
+    background-color: #334155;
+    border-color: #94a3b8;
+  }
+
+  [data-theme="dark"] .btn-light {
+    background-color: var(--surface-subtle);
+    border-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .btn-light:hover {
+    background-color: #334155;
+    border-color: #475569;
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] code {
+    color: #f472b6;
+  }
+
+  [data-theme="dark"] pre {
+    color: var(--text-color);
+  }
+
   /* 暗色模式下的状态徽章 */
   [data-theme="dark"] .status-badge.enabled {
     background-color: rgba(16, 185, 129, 0.2);
@@ -347,6 +508,7 @@
   /* 暗色模式下的 Cookie 值显示 */
   [data-theme="dark"] .cookie-value {
     background-color: var(--input-bg);
+    border-color: var(--border-color);
     color: var(--text-color);
   }
 
