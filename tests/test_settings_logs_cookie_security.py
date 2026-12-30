@@ -170,15 +170,21 @@ class BatchOneSecurityTests(unittest.TestCase):
             self.assertEqual(result.status_code, 200)
             self.assertNotIn(data['smtp_password'], result.text)
             self.assertEqual({k: self.db.get_system_setting(k) for k in data}, data)
+            stored, = self.db.conn.execute("SELECT value FROM system_settings WHERE key='smtp_password'").fetchone()
+            self.assertNotEqual(stored, data['smtp_password'])
+            self.assertEqual(self.db._decrypt_secret(stored), data['smtp_password'])
         loaded = self.client.get('/system-settings', headers=admin)
         self.assertEqual(loaded.json()['smtp_password_configured'], 'true')
         self.assertEqual(loaded.json()['smtp_password'], '')
         self.assertNotIn(data['smtp_password'], loaded.text)
 
+        self.enterContext(mock.patch('utils.outbound_guard.socket.getaddrinfo',
+                                     return_value=[(2, 1, 6, '', ('93.184.216.34', 465))]))
         with mock.patch('smtplib.SMTP_SSL') as ssl, mock.patch('smtplib.SMTP') as plain, \
                 mock.patch.object(self.db, '_send_email_via_api', return_value=False):
             self.assertTrue(asyncio.run(self.db.send_verification_email('to@example.invalid', '123456')))
-            ssl.assert_called_once_with(data['smtp_server'], 465)
+            ssl.assert_called_once_with(data['smtp_server'], 465, context=mock.ANY, timeout=30)
+            self.assertTrue(ssl.call_args.kwargs['context'].check_hostname)
             plain.assert_not_called()
             ssl.return_value.starttls.assert_not_called()
             ssl.return_value.login.assert_called_once_with(data['smtp_user'], data['smtp_password'])
@@ -242,6 +248,9 @@ class BatchOneSecurityTests(unittest.TestCase):
             self.assertEqual(page.input_value('#smtp_from'), data['smtp_from'])
             self.assertEqual(page.evaluate('window.lastToast'), 'SMTP 配置已保存')
             self.assertEqual({k: self.db.get_system_setting(k) for k in data}, data)
+            stored, = self.db.conn.execute("SELECT value FROM system_settings WHERE key='smtp_password'").fetchone()
+            self.assertNotEqual(stored, data['smtp_password'])
+            self.assertEqual(self.db._decrypt_secret(stored), data['smtp_password'])
             browser.close()
 
     def test_non_admin_cannot_modify_any_global_system_setting(self):

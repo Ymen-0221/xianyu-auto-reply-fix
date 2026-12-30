@@ -131,6 +131,35 @@ class AccessTests(unittest.TestCase):
             self.db.update_user_admin_status(self.uid, admin)
             self.assertEqual(self.client.get('/admin/users', headers=self.seller).status_code, code)
 
+    def test_item_draft_and_live_reference_permissions(self):
+        self.db.save_cookie('shop','synthetic',self.uid)
+        self.db.save_item_info('shop','item',{'title':'手机'})
+        self.db.update_item_reply('shop','item','仅支持苹果系统')
+        self.db.save_chat_message('shop','chat','buyer','模拟','能联机吗', item_id='item',direction=2)
+        self.db.save_chat_message('shop','chat','shop','模拟','支持四人联机', item_id='item',direction=1,reply_source='手动')
+        group = self.create('ai')
+        self.assign(group)
+        draft = dict(item_id='item',message='能用吗',history=[{'question':'你好','answer':'在的'}],
+                     draft_settings=dict(model_name='mock',api_type='ollama',ai_enabled=False,
+                                         use_item_chat_history_as_prompt=True,use_auto_reply_as_prompt=True))
+        def trial():
+            return self.client.post('/ai-reply-test/shop', headers=self.seller, json=draft)
+        with mock.patch.object(self.server.ai_reply_engine, 'generate_reply', return_value='测试') as model:
+            self.assertEqual(trial().status_code,403)
+            model.assert_not_called()
+            self.assign(group, items=True, chat=True, reply=True)
+            res = trial()
+            self.assertEqual(res.status_code,200)
+            self.assertIn('四人联机', res.json()['item_context'])
+            self.assertIn('仅支持苹果系统', res.json()['item_context'])
+            self.assertTrue(model.call_args.kwargs['is_test'])
+            self.assertEqual(model.call_args.kwargs['test_history'][0].question,'你好')
+            self.assign(group, items=True)
+            res = trial()
+            self.assertEqual(res.status_code,200)
+            self.assertNotIn('四人联机', res.text)
+            self.assertNotIn('仅支持苹果系统', res.text)
+
     def test_model_discovery_and_sku_routes_enforce_live_permissions(self):
         group = self.create('delivery')
         self.assign(group)

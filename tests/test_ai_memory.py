@@ -34,6 +34,7 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         live._check_buyer_blacklist_for_action = Mock(return_value=False)
         live._apply_message_filters = AsyncMock(return_value={})
         live.get_item_specific_reply = AsyncMock(return_value=None)
+        live.get_item_info = AsyncMock(return_value={})
         live.get_keyword_reply = AsyncMock(return_value=None)
         live.get_default_reply = AsyncMock(return_value=None)
         live.list_conversation_messages_page = AsyncMock()
@@ -65,6 +66,42 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
 
     def prompt(self):
         return self.model.call_args.args[1][-1]['content']
+
+    def test_bargain_memory_and_protected_api_key_coexist(self):
+        data = dict(api_key='test-key', bargain_config='{"mode":"disabled"}',
+                    use_auto_reply_as_prompt=True, use_item_chat_history_as_prompt=True)
+        self.configure(limit=29)
+        self.assertTrue(self.db.save_ai_reply_settings('acc', data))
+        for saved in (self.db.get_ai_reply_settings('acc'), self.db.get_all_ai_reply_settings()['acc']):
+            self.assertEqual(saved['memory']['limit'], 29)
+            self.assertEqual({key:saved[key] for key in data}, data)
+        stored, = self.db.conn.execute("SELECT api_key FROM ai_reply_settings WHERE cookie_id='acc'").fetchone()
+        self.assertNotEqual(stored, data['api_key'])
+
+    def test_item_reference_respects_visibility_reset_transfer_and_sources(self):
+        reference = lambda: self.db.get_item_chat_history_context('acc', 'i', exclude_chat_id='c')
+        self.add('支持安卓系统吗', chat='p@goofish')
+        self.add('支持安卓和苹果', '手动', chat='p@goofish')
+        self.add('仅供内部使用', '手动', chat='p@goofish', visible=False)
+        self.add('支持联机吗', chat='c@goofish')
+        self.add('可以联机', '手动', chat='c@goofish')
+        self.assertIn('支持安卓和苹果', reference())
+        self.assertNotIn('仅供内部', reference())
+        self.assertNotIn('可以联机', reference())
+        self.configure(manual=False)
+        self.assertFalse(reference())
+        self.configure()
+        memory.reset(self.db, 'acc', 'p')
+        self.assertFalse(reference())
+        self.assertEqual(self.db.get_item_chat_counts_by_cookie('acc'), {'i': 2})
+        self.add('支持多人模式吗', chat='p')
+        self.add('支持四人模式', '手动', chat='p')
+        self.assertIn('四人模式', reference())
+        with self.db.conn:
+            self.db.conn.execute("UPDATE cookies SET user_id=user_id+1 WHERE id='acc'")
+            self.db.conn.execute("UPDATE cookies SET user_id=user_id-1 WHERE id='acc'")
+        self.assertFalse(reference())
+        self.assertEqual(self.db.get_item_chat_counts_by_cookie('acc'), {})
 
     async def test_debounce_keeps_order_sends_only_once(self):
         for message in ('要深蓝色','大号','还有货吗'):

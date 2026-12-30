@@ -42,12 +42,70 @@ function sanitizeExternalUrl(raw) {
 if (typeof document !== 'undefined' && !window.__xianyuSafeOpenUrlBound) {
     window.__xianyuSafeOpenUrlBound = true;
     document.addEventListener('click', (event) => {
-        const trigger = event.target && event.target.closest ? event.target.closest('[data-open-url]') : null;
-        if (!trigger) return;
-        const safeUrl = sanitizeExternalUrl(trigger.getAttribute('data-open-url'));
-        if (!safeUrl) return;
-        event.preventDefault();
-        window.open(safeUrl, '_blank', 'noopener,noreferrer');
+        const target = event.target && event.target.closest ? event.target : null;
+        if (!target) return;
+
+        const openTrigger = target.closest('[data-open-url]');
+        if (openTrigger) {
+            const safeUrl = sanitizeExternalUrl(openTrigger.getAttribute('data-open-url'));
+            if (!safeUrl) return;
+            event.preventDefault();
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+            return;
+        }
+
+        const previewTrigger = target.closest('[data-preview-image-url]');
+        if (previewTrigger && typeof showImageModal === 'function') {
+            const safeImgUrl = sanitizeExternalUrl(previewTrigger.getAttribute('data-preview-image-url'));
+            if (!safeImgUrl) return;
+            event.preventDefault();
+            showImageModal(safeImgUrl);
+            return;
+        }
+
+        const resolveBtn = target.closest('[data-resolve-review-id]');
+        if (resolveBtn && typeof resolveExternalDeliveryReview === 'function') {
+            event.preventDefault();
+            const recId = Number(resolveBtn.getAttribute('data-resolve-review-id') || 0);
+            const ordId = resolveBtn.getAttribute('data-resolve-order-id') || '';
+            resolveExternalDeliveryReview(recId, ordId);
+            return;
+        }
+
+        const filterEditBtn = target.closest('[data-edit-filter-rule-id]');
+        if (filterEditBtn && typeof editMessageFilterRule === 'function') {
+            event.preventDefault();
+            const rid = Number(filterEditBtn.getAttribute('data-edit-filter-rule-id') || 0);
+            const record = window.__messageFilterRecordMap && window.__messageFilterRecordMap.get(rid);
+            if (record) {
+                editMessageFilterRule(record);
+            }
+            return;
+        }
+
+        const specBtn = target.closest('[data-spec-action]');
+        if (specBtn) {
+            event.preventDefault();
+            const action = specBtn.getAttribute('data-spec-action');
+            const modalKey = specBtn.getAttribute('data-modal-key') || '';
+            const itemId = specBtn.getAttribute('data-item-id') || '';
+            if (action === 'toggle-all' && typeof toggleAllDeliveryRuleSpecsForItem === 'function') {
+                toggleAllDeliveryRuleSpecsForItem(modalKey, itemId);
+            } else if (action === 'refresh' && typeof refreshDeliveryRuleItemSpecs === 'function') {
+                refreshDeliveryRuleItemSpecs(modalKey, itemId);
+            } else if (action === 'add-manual' && typeof addManualDeliveryRuleSpec === 'function') {
+                addManualDeliveryRuleSpec(modalKey, itemId);
+            }
+        }
+    });
+
+    document.addEventListener('change', (event) => {
+        const el = event.target && event.target.closest ? event.target.closest('[data-spec-choice]') : null;
+        if (!el || typeof toggleDeliveryRuleSpecChoice !== 'function') return;
+        const modalKey = el.getAttribute('data-modal-key') || '';
+        const itemId = el.getAttribute('data-item-id') || '';
+        const idx = Number(el.getAttribute('data-spec-idx') || 0);
+        toggleDeliveryRuleSpecChoice(modalKey, itemId, idx, Boolean(el.checked));
     });
 }
 let keywordsData = {};
@@ -533,9 +591,9 @@ function handleDashboardAnnouncementAction(announcement) {
     }
 
     if (actionType === 'url') {
-        const targetUrl = String(announcement?.action_url || '').trim();
-        if (targetUrl) {
-            window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        const safeTargetUrl = sanitizeExternalUrl(announcement?.action_url);
+        if (safeTargetUrl) {
+            window.open(safeTargetUrl, '_blank', 'noopener,noreferrer');
         }
     }
 }
@@ -2988,11 +3046,12 @@ function renderKeywordsList(keywords) {
         // 回复内容显示
         let replyDisplay = '';
     if (isImageType) {
-            const imageUrl = group.reply || group.image_url || '';
+            const safeImageUrl = sanitizeExternalUrl(group.reply || group.image_url || '');
+            const escapedImgUrl = escapeHtml(safeImageUrl);
             replyDisplay = `
                 <div class="keyword-group-reply">
                     <div class="d-flex align-items-center gap-3">
-                <img src="${imageUrl}" alt="关键词图片" class="keyword-image-preview" onclick="showImageModal('${imageUrl}')">
+                <img src="${escapedImgUrl}" alt="关键词图片" class="keyword-image-preview" data-preview-image-url="${escapedImgUrl}" style="cursor: pointer;">
                 <div class="flex-grow-1">
                             <strong>回复图片：</strong>
                             <small class="text-muted d-block">点击图片查看大图</small>
@@ -3005,7 +3064,7 @@ function renderKeywordsList(keywords) {
                 <div class="keyword-group-reply" id="reply-display-${groupIndex}">
                     <div class="d-flex align-items-center">
                         <strong>回复内容：</strong>
-                        <span class="reply-text-content">${group.reply || '<span class="text-muted">（空回复，不自动回复）</span>'}</span>
+                        <span class="reply-text-content">${group.reply ? escapeHtml(group.reply) : '<span class="text-muted">（空回复，不自动回复）</span>'}</span>
                         <button class="reply-edit-btn" onclick="editGroupReply(${groupIndex})" title="编辑回复内容">
                             <i class="bi bi-pencil"></i> 编辑
                         </button>
@@ -3018,8 +3077,8 @@ function renderKeywordsList(keywords) {
         const keywordsList = group.keywords.map((kw, kwIndex) => `
             <span class="keyword-chip">
             <i class="bi bi-tag-fill"></i>
-                ${kw}
-                <button class="chip-remove-btn" onclick="deleteSpecificKeyword('${group.id}', ${kwIndex})" title="删除此关键词">
+                ${escapeHtml(kw)}
+                <button class="chip-remove-btn" onclick="deleteSpecificKeyword('${escapeHtml(group.id)}', ${kwIndex})" title="删除此关键词">
                     <i class="bi bi-x"></i>
             </button>
             </span>
@@ -3036,8 +3095,8 @@ function renderKeywordsList(keywords) {
             return `
                 <span class="item-chip">
                     <i class="bi ${icon}"></i>
-                    ${displayText}
-                    <button class="chip-remove-btn" onclick="deleteSpecificItem('${group.id}', ${itemIndex})" title="删除此商品配置">
+                    ${escapeHtml(displayText)}
+                    <button class="chip-remove-btn" onclick="deleteSpecificItem('${escapeHtml(group.id)}', ${itemIndex})" title="删除此商品配置">
                         <i class="bi bi-x"></i>
             </button>
                 </span>
@@ -3169,13 +3228,12 @@ function editGroupReply(groupIndex) {
     const container = document.getElementById(`reply-display-${groupIndex}`);
     if (!container) return;
 
-    // 转义HTML用于textarea
     const replyText = group.reply || '';
 
     container.innerHTML = `
         <strong>回复内容：</strong>
         <div class="reply-edit-area">
-            <textarea class="reply-edit-textarea" id="reply-edit-input-${groupIndex}" rows="3" placeholder="请输入回复内容">${replyText}</textarea>
+            <textarea class="reply-edit-textarea" id="reply-edit-input-${groupIndex}" rows="3" placeholder="请输入回复内容"></textarea>
             <div class="reply-edit-actions">
                 <button class="reply-cancel-btn" onclick="cancelGroupReplyEdit(${groupIndex})">
                     <i class="bi bi-x-lg"></i> 取消
@@ -3187,8 +3245,9 @@ function editGroupReply(groupIndex) {
         </div>
     `;
 
-    // 聚焦并将光标移到末尾
+    // 通过 DOM 属性赋值并聚焦将光标移到末尾，避免 </textarea> 标签逃逸
     const textarea = document.getElementById(`reply-edit-input-${groupIndex}`);
+    textarea.value = replyText;
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
@@ -3776,8 +3835,10 @@ function renderMessageFilters(records) {
         return;
     }
 
+    window.__messageFilterRecordMap = new Map();
     tableBody.innerHTML = records.map(record => {
         const ruleId = Number(record.id || 0);
+        window.__messageFilterRecordMap.set(ruleId, record);
         const name = String(record.name || '').trim();
         const patterns = Array.isArray(record.patterns) ? record.patterns : [];
         const patternPreview = patterns.slice(0, 3).join(' / ');
@@ -3788,7 +3849,6 @@ function renderMessageFilters(records) {
         const targetParts = [];
         targetParts.push(cookieId ? `账号 ${cookieId}` : '全部账号');
         if (itemId) targetParts.push(`商品 ${itemId}`);
-        const encodedRecord = encodeURIComponent(JSON.stringify(record));
         return `
             <tr>
                 <td>
@@ -3812,7 +3872,7 @@ function renderMessageFilters(records) {
                 <td><small class="text-muted text-nowrap">${escapeHtml(updatedAt)}</small></td>
                 <td>
                     <div class="btn-group btn-group-sm" role="group">
-                        <button type="button" class="btn btn-outline-primary" onclick="editMessageFilterRule('${encodedRecord}')" title="编辑">
+                        <button type="button" class="btn btn-outline-primary" data-edit-filter-rule-id="${ruleId}" title="编辑">
                             <i class="bi bi-pencil"></i>
                         </button>
                         <button type="button" class="btn btn-outline-danger" onclick="deleteMessageFilter(${ruleId})" title="删除">
@@ -3914,9 +3974,14 @@ async function saveMessageFilterRule() {
     }
 }
 
-function editMessageFilterRule(encodedRecord) {
+function editMessageFilterRule(recordOrEncoded) {
     try {
-        const record = JSON.parse(decodeURIComponent(encodedRecord));
+        const record = typeof recordOrEncoded === 'string'
+            ? JSON.parse(decodeURIComponent(recordOrEncoded))
+            : recordOrEncoded;
+        if (!record || typeof record !== 'object') {
+            throw new Error('无效规则对象');
+        }
         messageFilterState.editingId = Number(record.id || 0);
         const formTitle = document.getElementById('messageFilterFormTitle');
         if (formTitle) formTitle.textContent = '编辑过滤规则';
@@ -5243,28 +5308,32 @@ async function loadCookies() {
 
         // 自动求小红花状态（默认关闭）
         const autoRedFlower = cookie.auto_red_flower === undefined ? false : cookie.auto_red_flower;
+        const safeCookieId = escapeHtml(cookie.id);
+        const safeCookieValue = escapeHtml(cookie.value || '未设置');
+        const safeRemark = escapeHtml(cookie.remark || '');
+        const pauseMinutes = cookie.pause_duration !== undefined ? Number(cookie.pause_duration) : 10;
 
         tr.innerHTML = `
         <td class="align-middle">
             <div class="cookie-id">
-            <strong class="text-primary">${cookie.id}</strong>
+            <strong class="text-primary">${safeCookieId}</strong>
             </div>
         </td>
         <td class="align-middle">
             <div class="cookie-value" title="点击复制Cookie" style="font-family: monospace; font-size: 0.875rem; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-            ${cookie.value || '未设置'}
+            ${safeCookieValue}
             </div>
         </td>
         <td class="align-middle">
             <span class="badge ${cookie.keywordCount > 0 ? 'bg-success' : 'bg-secondary'}">
-            ${cookie.keywordCount} 个关键词
+            ${Number(cookie.keywordCount || 0)} 个关键词
             </span>
         </td>
         <td class="align-middle">
             <div class="account-status-cell">
             <div class="account-status-main">
                 <label class="status-toggle" title="${isEnabled ? '点击禁用' : '点击启用'}">
-                    <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleAccountStatus('${cookie.id}', this.checked)">
+                    <input type="checkbox" ${isEnabled ? 'checked' : ''} data-acc-change="status">
                     <span class="status-slider"></span>
                 </label>
                 <span class="status-badge ${isEnabled ? 'enabled' : 'disabled'}" title="${isEnabled ? '账号已启用' : '账号已禁用'}">
@@ -5283,7 +5352,7 @@ async function loadCookies() {
         <td class="align-middle">
             <div class="d-flex align-items-center gap-2">
             <label class="status-toggle" title="${autoConfirm ? '点击关闭自动确认发货' : '点击开启自动确认发货'}">
-                <input type="checkbox" ${autoConfirm ? 'checked' : ''} onchange="toggleAutoConfirm('${cookie.id}', this.checked)">
+                <input type="checkbox" ${autoConfirm ? 'checked' : ''} data-acc-change="auto-confirm">
                 <span class="status-slider"></span>
             </label>
             <span class="status-badge ${autoConfirm ? 'enabled' : 'disabled'}" title="${autoConfirm ? '自动确认发货已开启' : '自动确认发货已关闭'}">
@@ -5294,28 +5363,28 @@ async function loadCookies() {
         <td class="align-middle">
             <div class="d-flex align-items-center gap-2">
             <label class="status-toggle" title="${autoComment ? '点击关闭自动好评' : '点击开启自动好评'}">
-                <input type="checkbox" ${autoComment ? 'checked' : ''} onchange="toggleAutoComment('${cookie.id}', this.checked)">
+                <input type="checkbox" ${autoComment ? 'checked' : ''} data-acc-change="auto-comment">
                 <span class="status-slider"></span>
             </label>
             <span class="status-badge ${autoComment ? 'enabled' : 'disabled'}" title="${autoComment ? '自动好评已开启' : '自动好评已关闭'}">
                 <i class="bi bi-${autoComment ? 'star-fill' : 'star'}"></i>
             </span>
-            <button class="btn btn-sm btn-outline-warning ms-1" onclick="showCommentTemplates('${cookie.id}')" title="管理好评模板">
+            <button class="btn btn-sm btn-outline-warning ms-1" data-acc-click="comment-templates" title="管理好评模板">
                 <i class="bi bi-card-text"></i>
             </button>
             </div>
         </td>
         <td class="align-middle">
-            <div class="remark-cell" data-cookie-id="${cookie.id}">
-                <span class="remark-display" onclick="editRemark('${cookie.id}', '${(cookie.remark || '').replace(/'/g, '&#39;')}')" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
-                    ${cookie.remark || '<i class="bi bi-plus-circle text-muted"></i> 添加备注'}
+            <div class="remark-cell" data-cookie-id="${safeCookieId}">
+                <span class="remark-display" data-remark="${safeRemark}" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
+                    ${cookie.remark ? safeRemark : '<i class="bi bi-plus-circle text-muted"></i> 添加备注'}
                 </span>
             </div>
         </td>
         <td class="align-middle">
-            <div class="pause-duration-cell" data-cookie-id="${cookie.id}">
-                <span class="pause-duration-display" onclick="editPauseDuration('${cookie.id}', ${cookie.pause_duration !== undefined ? cookie.pause_duration : 10})" title="点击编辑暂停时间" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
-                    <i class="bi bi-clock me-1"></i>${cookie.pause_duration === 0 ? '不暂停' : (cookie.pause_duration || 10) + '分钟'}
+            <div class="pause-duration-cell" data-cookie-id="${safeCookieId}">
+                <span class="pause-duration-display" data-acc-click="pause-duration" title="点击编辑暂停时间" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
+                    <i class="bi bi-clock me-1"></i>${pauseMinutes === 0 ? '不暂停' : (pauseMinutes || 10) + '分钟'}
                 </span>
             </div>
         </td>
@@ -5323,52 +5392,82 @@ async function loadCookies() {
             <div class="account-actions-toolbar" role="group" aria-label="账号操作">
             <div class="account-action-group account-action-group-basic" aria-label="基础操作">
                 <span class="account-action-group-label">基础</span>
-                <button class="btn btn-sm btn-outline-secondary account-action-btn" onclick="showFaceVerification('${cookie.id}')" title="查看验证截图" data-action="face-verification">
+                <button class="btn btn-sm btn-outline-secondary account-action-btn" data-acc-click="face-verification" title="查看验证截图" data-action="face-verification">
                     <i class="bi bi-shield-check"></i><span class="action-text">验证</span>
                 </button>
-                <button class="btn btn-sm btn-outline-primary account-action-btn" onclick="editCookieInline('${cookie.id}', '${cookie.value}')" title="修改账号信息与Cookie" data-action="edit-cookie" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-primary account-action-btn" data-acc-click="edit-cookie" title="修改账号信息与Cookie" data-action="edit-cookie" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-pencil"></i><span class="action-text">编辑</span>
                 </button>
             </div>
             <div class="account-action-group account-action-group-reply" aria-label="回复配置">
                 <span class="account-action-group-label">回复</span>
-                <button class="btn btn-sm btn-outline-success account-action-btn" onclick="goToAutoReply('${cookie.id}')" title="${isEnabled ? '设置自动回复' : '配置关键词 (账号已禁用)'}" data-action="auto-reply">
+                <button class="btn btn-sm btn-outline-success account-action-btn" data-acc-click="auto-reply" title="${isEnabled ? '设置自动回复' : '配置关键词 (账号已禁用)'}" data-action="auto-reply">
                     <i class="bi bi-chat-dots"></i><span class="action-text">规则</span>
                 </button>
-                <button class="btn btn-sm btn-outline-warning account-action-btn" onclick="configAIReply('${cookie.id}')" title="配置AI回复" data-action="ai-reply" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-warning account-action-btn" data-acc-click="ai-reply" title="配置AI回复" data-action="ai-reply" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-robot"></i><span class="action-text">AI</span>
                 </button>
-                <button class="btn btn-sm btn-outline-danger account-action-btn" onclick="runHistoricalAutoCommentForAccount('${cookie.id}')" title="历史订单补评价" data-action="history-rate" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-danger account-action-btn" data-acc-click="history-rate" title="历史订单补评价" data-action="history-rate" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-star-fill"></i><span class="action-text">补评</span>
                 </button>
             </div>
             <div class="account-action-group account-action-group-item" aria-label="商品操作">
                 <span class="account-action-group-label">商品</span>
-                <button class="btn btn-sm btn-outline-secondary account-action-btn" onclick="polishAccountItems('${cookie.id}')" title="立即擦亮全部商品" data-action="polish-items" data-polish-account="${escapeHtml(cookie.id)}" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-secondary account-action-btn" data-acc-click="polish-items" title="立即擦亮全部商品" data-action="polish-items" data-polish-account="${safeCookieId}" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-stars"></i><span class="action-text">擦亮</span>
                 </button>
-                <button class="btn btn-sm btn-outline-info account-action-btn" onclick="openPolishScheduleModal('${cookie.id}')" title="设置定时擦亮" data-action="polish-schedule" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-info account-action-btn" data-acc-click="polish-schedule" title="设置定时擦亮" data-action="polish-schedule" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-clock"></i><span class="action-text">定时</span>
                 </button>
-                <span class="small text-muted" data-polish-progress="${escapeHtml(cookie.id)}" aria-live="polite"></span>
+                <span class="small text-muted" data-polish-progress="${safeCookieId}" aria-live="polite"></span>
             </div>
             <div class="account-action-group account-action-group-flower" aria-label="小红花操作">
                 <span class="account-action-group-label">小红花</span>
-                <button class="btn btn-sm ${autoRedFlower ? 'btn-outline-danger' : 'btn-outline-secondary'} account-action-btn" onclick="toggleAutoRedFlower('${cookie.id}', ${!autoRedFlower})" title="${autoRedFlower ? '关闭自动求小红花' : '开启自动求小红花'}" data-auto-red-flower-toggle="${cookie.id}" data-auto-red-flower-active="${autoRedFlower ? 'true' : 'false'}">
+                <button class="btn btn-sm ${autoRedFlower ? 'btn-outline-danger' : 'btn-outline-secondary'} account-action-btn" data-acc-click="toggle-red-flower" title="${autoRedFlower ? '关闭自动求小红花' : '开启自动求小红花'}" data-auto-red-flower-toggle="${safeCookieId}" data-auto-red-flower-active="${autoRedFlower ? 'true' : 'false'}">
                     <i class="bi bi-flower${autoRedFlower ? '1' : '2'}"></i><span class="action-text">${autoRedFlower ? '已开' : '开启'}</span>
                 </button>
-                <button class="btn btn-sm btn-outline-danger account-action-btn" onclick="runAutoRedFlowerForAccount('${cookie.id}')" title="立即执行求小红花" data-red-flower-run="${cookie.id}" data-red-flower-active="${autoRedFlower ? 'true' : 'false'}" ${(!isEnabled || !autoRedFlower) ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-danger account-action-btn" data-acc-click="run-red-flower" title="立即执行求小红花" data-red-flower-run="${safeCookieId}" data-red-flower-active="${autoRedFlower ? 'true' : 'false'}" ${(!isEnabled || !autoRedFlower) ? 'disabled' : ''}>
                     <i class="bi bi-send-fill"></i><span class="action-text">执行</span>
                 </button>
             </div>
             <div class="account-action-group account-action-group-danger" aria-label="危险操作">
-                <button class="btn btn-sm btn-outline-danger account-action-btn account-action-delete" onclick="delCookie('${cookie.id}')" title="删除账号" data-action="delete-account">
+                <button class="btn btn-sm btn-outline-danger account-action-btn account-action-delete" data-acc-click="delete-account" title="删除账号" data-action="delete-account">
                     <i class="bi bi-trash"></i><span class="action-text">删除</span>
                 </button>
             </div>
             </div>
         </td>
         `;
+        // 通过闭包绑定事件，避免将 cookie.id / cookie.value / cookie.remark 拼入内联 JS
+        const cid = cookie.id;
+        tr.querySelector('[data-acc-change="status"]')?.addEventListener('change', (e) => toggleAccountStatus(cid, e.target.checked));
+        tr.querySelector('[data-acc-change="auto-confirm"]')?.addEventListener('change', (e) => toggleAutoConfirm(cid, e.target.checked));
+        tr.querySelector('[data-acc-change="auto-comment"]')?.addEventListener('change', (e) => toggleAutoComment(cid, e.target.checked));
+        tr.querySelector('[data-acc-click="comment-templates"]')?.addEventListener('click', () => showCommentTemplates(cid));
+        const remarkDisplayEl = tr.querySelector('.remark-display');
+        if (remarkDisplayEl) {
+            remarkDisplayEl.addEventListener('click', () => {
+                if (remarkDisplayEl.querySelector('input')) return;
+                editRemark(cid, remarkDisplayEl.dataset.remark || '');
+            });
+        }
+        tr.querySelector('[data-acc-click="pause-duration"]')?.addEventListener('click', () => editPauseDuration(cid, pauseMinutes));
+        tr.querySelector('[data-acc-click="face-verification"]')?.addEventListener('click', () => showFaceVerification(cid));
+        tr.querySelector('[data-acc-click="edit-cookie"]')?.addEventListener('click', () => editCookieInline(cid));
+        tr.querySelector('[data-acc-click="auto-reply"]')?.addEventListener('click', () => goToAutoReply(cid));
+        tr.querySelector('[data-acc-click="ai-reply"]')?.addEventListener('click', () => configAIReply(cid));
+        tr.querySelector('[data-acc-click="history-rate"]')?.addEventListener('click', () => runHistoricalAutoCommentForAccount(cid));
+        tr.querySelector('[data-acc-click="polish-items"]')?.addEventListener('click', () => polishAccountItems(cid));
+        tr.querySelector('[data-acc-click="polish-schedule"]')?.addEventListener('click', () => openPolishScheduleModal(cid));
+        const redFlowerBtn = tr.querySelector('[data-acc-click="toggle-red-flower"]');
+        if (redFlowerBtn) {
+            redFlowerBtn.addEventListener('click', () => {
+                const currentlyActive = redFlowerBtn.getAttribute('data-auto-red-flower-active') === 'true';
+                toggleAutoRedFlower(cid, !currentlyActive);
+            });
+        }
+        tr.querySelector('[data-acc-click="run-red-flower"]')?.addEventListener('click', () => runAutoRedFlowerForAccount(cid));
+        tr.querySelector('[data-acc-click="delete-account"]')?.addEventListener('click', () => delCookie(cid));
         tbody.appendChild(tr);
     });
 
@@ -7043,31 +7142,34 @@ function renderDefaultRepliesList(accounts, defaultReplies) {
 
     tr.innerHTML = `
         <td>
-        <strong class="text-primary">${accountId}</strong>
+        <strong class="text-primary">${escapeHtml(accountId)}</strong>
         </td>
         <td>${statusBadge}</td>
         <td>${replyOnceBadge}</td>
         <td>
-        <div class="text-truncate" style="max-width: 300px;" title="${replySettings.reply_content || ''}">
-            ${contentPreview}
+        <div class="text-truncate" style="max-width: 300px;" title="${escapeHtml(replySettings.reply_content || '')}">
+            ${escapeHtml(contentPreview)}
         </div>
         </td>
         <td>
         <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="editDefaultReply('${accountId}')" title="编辑">
+            <button class="btn btn-sm btn-outline-primary" data-dr-action="edit" title="编辑">
             <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-info" onclick="testDefaultReply('${accountId}')" title="测试">
+            <button class="btn btn-sm btn-outline-info" data-dr-action="test" title="测试">
             <i class="bi bi-play"></i>
             </button>
             ${replySettings.reply_once ? `
-            <button class="btn btn-sm btn-outline-warning" onclick="clearDefaultReplyRecords('${accountId}')" title="清空记录">
+            <button class="btn btn-sm btn-outline-warning" data-dr-action="clear" title="清空记录">
             <i class="bi bi-arrow-clockwise"></i>
             </button>
             ` : ''}
         </div>
         </td>
     `;
+    tr.querySelector('[data-dr-action="edit"]')?.addEventListener('click', () => editDefaultReply(accountId));
+    tr.querySelector('[data-dr-action="test"]')?.addEventListener('click', () => testDefaultReply(accountId));
+    tr.querySelector('[data-dr-action="clear"]')?.addEventListener('click', () => clearDefaultReplyRecords(accountId));
 
     tbody.appendChild(tr);
     });
@@ -7193,6 +7295,9 @@ async function clearDefaultReplyRecords(accountId) {
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
 let _aiConfigInitialSnapshot = '';
+let aiTestItemsMap = new Map();
+let aiBargainConfigState = { mode: 'all_except_disabled', items: {} };
+let aiItemSystemPromptsState = {};
 let _aiModelsFetchTimer = null;
 let _aiModelsFetchToken = 0;
 let _aiModelsFetchController = null;
@@ -7204,6 +7309,637 @@ let _aiModelsModalCleanupBound = false;
 function _parseSafeInt(value, fallback) {
     const parsed = parseInt(value, 10);
     return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseBargainConfigState(raw) {
+    const fallback = { mode: 'all_except_disabled', items: {} };
+    if (!raw) return fallback;
+    let parsed = raw;
+    if (typeof raw === 'string') {
+        try {
+            parsed = JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    }
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const mode = ['selected_only', 'all_except_disabled', 'none'].includes(parsed.mode)
+        ? parsed.mode
+        : 'all_except_disabled';
+    const items = parsed.items && typeof parsed.items === 'object' ? { ...parsed.items } : {};
+    return { mode, items };
+}
+
+function isItemBargainAllowed(itemId, state = aiBargainConfigState) {
+    const mode = (state && state.mode) || 'all_except_disabled';
+    if (mode === 'none') return false;
+    const cfg = (state && state.items && state.items[itemId]) || {};
+    if (mode === 'selected_only') {
+        return cfg.allow_bargain === true;
+    }
+    return cfg.allow_bargain === undefined ? true : Boolean(cfg.allow_bargain);
+}
+
+function buildEffectiveBargainPolicySummary(itemId, itemPrice) {
+    const allowed = isItemBargainAllowed(itemId, aiBargainConfigState);
+    if (!allowed) {
+        return '不支持议价（一口价）';
+    }
+    const cfg = (aiBargainConfigState.items && aiBargainConfigState.items[itemId]) || {};
+    const defaultPct = parseInt(document.getElementById('maxDiscountPercent')?.value, 10);
+    const defaultAmt = parseFloat(document.getElementById('maxDiscountAmount')?.value);
+    const defaultRounds = parseInt(document.getElementById('maxBargainRounds')?.value, 10);
+    const pct = Number.isFinite(cfg.max_discount_percent) ? cfg.max_discount_percent : (Number.isFinite(defaultPct) ? defaultPct : 10);
+    const amt = Number.isFinite(cfg.max_discount_amount) ? cfg.max_discount_amount : (Number.isFinite(defaultAmt) ? defaultAmt : 100);
+    const rounds = Number.isFinite(cfg.max_bargain_rounds) ? cfg.max_bargain_rounds : (Number.isFinite(defaultRounds) ? defaultRounds : 3);
+    const parts = [];
+    if (Number.isFinite(cfg.min_price)) {
+        const numericPrice = itemPrice !== undefined && itemPrice !== null ? parseFloat(String(itemPrice).replace(/[^\d.]/g, '')) : NaN;
+        if (Number.isFinite(numericPrice) && numericPrice >= cfg.min_price) {
+            parts.push(`议价区间 ${cfg.min_price} ~ ${numericPrice} 元`);
+        } else {
+            parts.push(`最低底价 ${cfg.min_price} 元`);
+        }
+    }
+    parts.push(`最多 ${rounds} 轮`);
+    parts.push(`最大优惠 ${pct}% 或 ${amt} 元`);
+    return `允许议价（${parts.join('，')}）`;
+}
+
+function onBargainModeChange() {
+    const modeSelect = document.getElementById('aiBargainMode');
+    const mode = modeSelect ? modeSelect.value : 'all_except_disabled';
+    aiBargainConfigState.mode = ['selected_only', 'all_except_disabled', 'none'].includes(mode)
+        ? mode
+        : 'all_except_disabled';
+
+    const defaultGrid = document.getElementById('aiDefaultBargainGrid');
+    const itemsSection = document.getElementById('aiBargainItemsSection');
+    if (defaultGrid) defaultGrid.style.display = aiBargainConfigState.mode === 'none' ? 'none' : 'grid';
+    if (itemsSection) itemsSection.style.display = aiBargainConfigState.mode === 'none' ? 'none' : 'block';
+
+    renderAIBargainItems();
+    onTestItemSelectChange();
+}
+
+function setAllItemsBargain(allow) {
+    if (!aiBargainConfigState.items || typeof aiBargainConfigState.items !== 'object') {
+        aiBargainConfigState.items = {};
+    }
+    aiTestItemsMap.forEach((_, itemId) => {
+        const existing = aiBargainConfigState.items[itemId] || {};
+        aiBargainConfigState.items[itemId] = { ...existing, allow_bargain: Boolean(allow) };
+    });
+    renderAIBargainItems();
+    onTestItemSelectChange();
+}
+
+function renderAIBargainItems() {
+    const listEl = document.getElementById('aiBargainItemList');
+    const summaryEl = document.getElementById('aiBargainSummary');
+    const searchEl = document.getElementById('aiBargainItemSearch');
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    const allItems = Array.from(aiTestItemsMap.values());
+    const allowedCount = allItems.filter(it => isItemBargainAllowed(String(it.item_id), aiBargainConfigState)).length;
+    if (summaryEl) {
+        summaryEl.textContent = allItems.length > 0
+            ? `可议价 ${allowedCount} / ${allItems.length} 件`
+            : '暂无已同步商品';
+    }
+
+    if (allItems.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-muted small py-2';
+        emptyEl.textContent = '当前账号暂无已同步商品，请先在「商品管理」同步商品，或直接使用上方默认议价参数。';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    const keyword = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const filtered = allItems.filter(it => {
+        if (!keyword) return true;
+        const title = String(it.item_title || '').toLowerCase();
+        const id = String(it.item_id || '').toLowerCase();
+        return title.includes(keyword) || id.includes(keyword);
+    });
+
+    if (filtered.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-muted small py-2';
+        emptyEl.textContent = '未匹配到符合条件的商品。';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    filtered.forEach(item => {
+        const itemId = String(item.item_id);
+        const allowed = isItemBargainAllowed(itemId, aiBargainConfigState);
+        const cfg = (aiBargainConfigState.items && aiBargainConfigState.items[itemId]) || {};
+
+        const card = document.createElement('div');
+        card.className = 'ai-bargain-item-card';
+
+        const header = document.createElement('div');
+        header.className = 'ai-bargain-item-header';
+
+        const info = document.createElement('div');
+        info.className = 'ai-bargain-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'ai-bargain-item-title';
+        titleEl.textContent = item.item_title || '未命名商品';
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ai-bargain-item-meta';
+        const priceLabel = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+            ? `标价 ${String(item.item_price).trim()}`
+            : '标价未知';
+        metaEl.textContent = `ID: ${itemId} · ${priceLabel}`;
+
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+
+        const switchWrap = document.createElement('div');
+        switchWrap.className = 'form-check form-switch mb-0 text-nowrap';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'form-check-input';
+        checkbox.checked = allowed;
+        const switchId = `bargainSwitch_${itemId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        checkbox.id = switchId;
+
+        const switchLabel = document.createElement('label');
+        switchLabel.className = 'form-check-label small';
+        switchLabel.htmlFor = switchId;
+        switchLabel.textContent = allowed ? '允许议价' : '不议价';
+
+        checkbox.addEventListener('change', () => {
+            const existing = aiBargainConfigState.items[itemId] || {};
+            aiBargainConfigState.items[itemId] = { ...existing, allow_bargain: checkbox.checked };
+            renderAIBargainItems();
+            onTestItemSelectChange();
+        });
+
+        switchWrap.appendChild(checkbox);
+        switchWrap.appendChild(switchLabel);
+        header.appendChild(info);
+        header.appendChild(switchWrap);
+        card.appendChild(header);
+
+        if (allowed) {
+            const rangeGrid = document.createElement('div');
+            rangeGrid.className = 'ai-bargain-item-range-grid';
+
+            const fields = [
+                { key: 'min_price', label: '最低底价(元)', placeholder: '不设限', step: '0.01', min: '0' },
+                { key: 'max_discount_percent', label: '最大优惠(%)', placeholder: '沿用默认', step: '1', min: '0', max: '100' },
+                { key: 'max_discount_amount', label: '最大优惠(元)', placeholder: '沿用默认', step: '0.01', min: '0' },
+                { key: 'max_bargain_rounds', label: '最大轮数', placeholder: '沿用默认', step: '1', min: '1', max: '20' },
+            ];
+
+            fields.forEach(def => {
+                const fieldWrap = document.createElement('div');
+                fieldWrap.className = 'ai-bargain-range-field';
+                const lbl = document.createElement('label');
+                lbl.textContent = def.label;
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.className = 'form-control form-control-sm';
+                inp.placeholder = def.placeholder;
+                inp.step = def.step;
+                inp.min = def.min;
+                if (def.max) inp.max = def.max;
+                if (cfg[def.key] !== undefined && cfg[def.key] !== null) {
+                    inp.value = String(cfg[def.key]);
+                }
+                inp.addEventListener('input', () => {
+                    const existing = aiBargainConfigState.items[itemId] || { allow_bargain: true };
+                    const valStr = inp.value.trim();
+                    if (valStr === '') {
+                        delete existing[def.key];
+                    } else {
+                        const num = Number(valStr);
+                        if (Number.isFinite(num) && num >= Number(def.min)) {
+                            existing[def.key] = def.step === '1' ? parseInt(valStr, 10) : num;
+                        }
+                    }
+                    aiBargainConfigState.items[itemId] = existing;
+                    onTestItemSelectChange();
+                });
+                fieldWrap.appendChild(lbl);
+                fieldWrap.appendChild(inp);
+                rangeGrid.appendChild(fieldWrap);
+            });
+            card.appendChild(rangeGrid);
+        }
+
+        listEl.appendChild(card);
+    });
+}
+
+function parseItemSystemPromptsState(rawPromptsObj) {
+    const result = {};
+    const source = rawPromptsObj && typeof rawPromptsObj === 'object' ? rawPromptsObj.item_system_prompts : null;
+    if (!source || typeof source !== 'object') return result;
+    Object.entries(source).forEach(([rawId, entry]) => {
+        const itemId = String(rawId || '').trim();
+        if (!itemId) return;
+        if (typeof entry === 'string') {
+            const prompt = entry.trim().slice(0, 4000);
+            if (prompt) result[itemId] = { prompt, mode: 'append' };
+        } else if (entry && typeof entry === 'object') {
+            const prompt = String(entry.prompt || '').trim().slice(0, 4000);
+            const mode = String(entry.mode || '').trim().toLowerCase() === 'replace' ? 'replace' : 'append';
+            if (prompt) result[itemId] = { prompt, mode };
+        }
+    });
+    return result;
+}
+
+function _getNormalizedItemSystemPrompts() {
+    const normalized = {};
+    Object.entries(aiItemSystemPromptsState || {}).forEach(([rawId, entry]) => {
+        const itemId = String(rawId || '').trim();
+        if (!itemId || !entry || typeof entry !== 'object') return;
+        const prompt = String(entry.prompt || '').trim().slice(0, 4000);
+        if (!prompt) return;
+        const mode = String(entry.mode || '').trim().toLowerCase() === 'replace' ? 'replace' : 'append';
+        normalized[itemId] = { prompt, mode };
+    });
+    return normalized;
+}
+
+function onItemSystemPromptSelectChange() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const modeSelect = document.getElementById('aiItemSystemPromptMode');
+    const textarea = document.getElementById('aiItemSystemPromptText');
+    const clearBtn = document.getElementById('aiItemSystemPromptClearBtn');
+    if (!select || !modeSelect || !textarea) return;
+
+    const itemId = String(select.value || '').trim();
+    const hasItem = Boolean(itemId);
+    textarea.disabled = !hasItem;
+    modeSelect.disabled = !hasItem;
+    const entry = hasItem ? aiItemSystemPromptsState[itemId] : null;
+    modeSelect.value = entry && entry.mode === 'replace' ? 'replace' : 'append';
+    textarea.value = entry && typeof entry.prompt === 'string' ? entry.prompt : '';
+    if (clearBtn) clearBtn.disabled = !hasItem || !entry;
+}
+
+function syncCurrentItemSystemPromptDraft() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const modeSelect = document.getElementById('aiItemSystemPromptMode');
+    const textarea = document.getElementById('aiItemSystemPromptText');
+    if (!select || !modeSelect || !textarea) return;
+
+    const itemId = String(select.value || '').trim();
+    if (!itemId) return;
+    const prompt = String(textarea.value || '').trim().slice(0, 4000);
+    const mode = modeSelect.value === 'replace' ? 'replace' : 'append';
+    if (prompt) {
+        aiItemSystemPromptsState[itemId] = { prompt, mode };
+    } else {
+        delete aiItemSystemPromptsState[itemId];
+    }
+    const clearBtn = document.getElementById('aiItemSystemPromptClearBtn');
+    if (clearBtn) clearBtn.disabled = !aiItemSystemPromptsState[itemId];
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function clearSelectedItemSystemPrompt() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    if (!select) return;
+    const itemId = String(select.value || '').trim();
+    if (!itemId) return;
+    delete aiItemSystemPromptsState[itemId];
+    onItemSystemPromptSelectChange();
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function removeItemSystemPrompt(itemId) {
+    const normalizedId = String(itemId || '').trim();
+    if (!normalizedId) return;
+    delete aiItemSystemPromptsState[normalizedId];
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    if (select && String(select.value || '').trim() === normalizedId) {
+        onItemSystemPromptSelectChange();
+    }
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function renderAIItemSystemPrompts({ skipSelectRebuild = false } = {}) {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const countEl = document.getElementById('aiItemSystemPromptCount');
+    const listEl = document.getElementById('aiItemSystemPromptList');
+    const searchInput = document.getElementById('aiItemSystemPromptSearch');
+    if (!listEl) return;
+
+    const normalized = _getNormalizedItemSystemPrompts();
+    aiItemSystemPromptsState = normalized;
+    const configuredIds = Object.keys(normalized);
+    if (countEl) {
+        countEl.textContent = configuredIds.length > 0 ? `已配置 ${configuredIds.length} 个商品` : '尚未配置';
+    }
+
+    const query = String(searchInput?.value || '').trim().toLowerCase();
+    const itemEntries = [];
+    const seenIds = new Set();
+    aiTestItemsMap.forEach((item, id) => {
+        seenIds.add(id);
+        itemEntries.push({ item_id: id, item_title: item.item_title || '未命名商品', item_price: item.item_price });
+    });
+    configuredIds.forEach(id => {
+        if (!seenIds.has(id)) {
+            itemEntries.push({ item_id: id, item_title: `商品 ${id}（未在当前列表）`, item_price: '' });
+        }
+    });
+
+    if (select && !skipSelectRebuild) {
+        const previous = String(select.value || '').trim();
+        select.innerHTML = '';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = itemEntries.length > 0 ? '-- 选择要配置的商品 --' : '当前账号暂无可选商品';
+        select.appendChild(placeholder);
+
+        itemEntries.forEach(entry => {
+            const option = document.createElement('option');
+            option.value = entry.item_id;
+            const mark = normalized[entry.item_id] ? '[已配] ' : '';
+            option.textContent = `${mark}${entry.item_title} (${entry.item_id})`;
+            select.appendChild(option);
+        });
+
+        if (previous && itemEntries.some(e => e.item_id === previous)) {
+            select.value = previous;
+        } else if (configuredIds.length > 0) {
+            select.value = configuredIds[0];
+        } else if (itemEntries.length > 0) {
+            select.value = itemEntries[0].item_id;
+        } else {
+            select.value = '';
+        }
+        onItemSystemPromptSelectChange();
+    } else if (select) {
+        Array.from(select.options).forEach(opt => {
+            if (!opt.value) return;
+            const matched = itemEntries.find(e => e.item_id === opt.value);
+            if (!matched) return;
+            const mark = normalized[opt.value] ? '[已配] ' : '';
+            opt.textContent = `${mark}${matched.item_title} (${opt.value})`;
+        });
+    }
+
+    listEl.innerHTML = '';
+    const filteredIds = configuredIds.filter(id => {
+        if (!query) return true;
+        const item = aiTestItemsMap.get(id);
+        const title = String((item && item.item_title) || '').toLowerCase();
+        return id.toLowerCase().includes(query) || title.includes(query);
+    });
+
+    if (filteredIds.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'text-muted small py-1';
+        empty.textContent = configuredIds.length === 0
+            ? '暂未为任何商品配置专属系统提示词；可在上方下拉框选择商品后填写。'
+            : '没有匹配筛选条件的已配置商品。';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    filteredIds.forEach(id => {
+        const cfg = normalized[id];
+        const item = aiTestItemsMap.get(id);
+        const title = (item && item.item_title) || `商品 ${id}`;
+
+        const card = document.createElement('div');
+        card.className = 'ai-item-prompt-card';
+
+        const header = document.createElement('div');
+        header.className = 'ai-bargain-item-header';
+
+        const info = document.createElement('div');
+        info.className = 'ai-bargain-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'ai-bargain-item-title';
+        titleEl.textContent = title;
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ai-bargain-item-meta';
+        metaEl.textContent = `ID: ${id} · `;
+
+        const badge = document.createElement('span');
+        badge.className = cfg.mode === 'replace' ? 'badge bg-warning text-dark' : 'badge bg-primary';
+        badge.textContent = cfg.mode === 'replace' ? '完全替换' : '追加模式';
+        metaEl.appendChild(badge);
+
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'd-flex gap-1';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'btn btn-outline-primary btn-sm';
+        editBtn.textContent = '编辑';
+        editBtn.addEventListener('click', () => {
+            if (!select) return;
+            select.value = id;
+            onItemSystemPromptSelectChange();
+            const textarea = document.getElementById('aiItemSystemPromptText');
+            if (textarea) textarea.focus();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-outline-danger btn-sm';
+        delBtn.textContent = '移除';
+        delBtn.addEventListener('click', () => removeItemSystemPrompt(id));
+
+        actions.appendChild(editBtn);
+        actions.appendChild(delBtn);
+
+        header.appendChild(info);
+        header.appendChild(actions);
+
+        const snippet = document.createElement('div');
+        snippet.className = 'ai-item-prompt-snippet mt-1';
+        snippet.textContent = cfg.prompt.length > 160 ? `${cfg.prompt.slice(0, 160)}...` : cfg.prompt;
+
+        card.appendChild(header);
+        card.appendChild(snippet);
+        listEl.appendChild(card);
+    });
+}
+
+function extractReadableItemDescForPreview(item) {
+    if (!item || typeof item !== 'object') return '';
+    const explicitDesc = typeof item.item_description === 'string' ? item.item_description.trim() : '';
+    if (explicitDesc) return explicitDesc;
+
+    const rawDetail = item.item_detail;
+    if (typeof rawDetail !== 'string' || !rawDetail.trim()) return '';
+    const trimmed = rawDetail.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+        return trimmed;
+    }
+    try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') {
+            for (const key of ['description', 'desc', 'item_description', 'itemDesc', 'content', 'detail']) {
+                const candidate = parsed[key];
+                if (typeof candidate === 'string' && candidate.trim() && !candidate.trim().startsWith('{') && !candidate.trim().startsWith('[')) {
+                    return candidate.trim();
+                }
+            }
+            const itemDO = parsed.itemDO || (parsed.data && parsed.data.itemDO);
+            if (itemDO && typeof itemDO === 'object') {
+                for (const key of ['desc', 'description', 'itemDesc', 'content']) {
+                    const candidate = itemDO[key];
+                    if (typeof candidate === 'string' && candidate.trim() && !candidate.trim().startsWith('{') && !candidate.trim().startsWith('[')) {
+                        return candidate.trim();
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        return '';
+    }
+    return '';
+}
+
+function onTestItemSelectChange() {
+    const select = document.getElementById('testItemSelect');
+    const previewEl = document.getElementById('testItemContextPreview');
+    const customFieldsEl = document.getElementById('testCustomItemFields');
+    if (!select || !previewEl || !customFieldsEl) return;
+
+    const selectedId = select.value;
+    if (!selectedId || selectedId === '__custom__') {
+        previewEl.style.display = 'none';
+        previewEl.innerHTML = '';
+        customFieldsEl.style.display = 'grid';
+        return;
+    }
+
+    customFieldsEl.style.display = 'none';
+    const item = aiTestItemsMap.get(selectedId);
+    if (!item) {
+        previewEl.style.display = 'none';
+        previewEl.innerHTML = '';
+        return;
+    }
+
+    const title = item.item_title || '未命名商品';
+    const price = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+        ? String(item.item_price).trim()
+        : '未知';
+    const desc = extractReadableItemDescForPreview(item);
+    const aiPrompt = typeof item.ai_prompt === 'string' ? item.ai_prompt.trim() : '';
+    const isMultiSpec = Boolean(item.is_multi_spec);
+    const bargainSummary = buildEffectiveBargainPolicySummary(selectedId, item.item_price);
+    const useAutoReplyAsPrompt = Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked);
+    const useItemChatHistoryAsPrompt = Boolean(document.getElementById('aiUseItemChatHistoryAsPrompt')?.checked);
+    const itemReplyPreview = typeof item.item_reply_preview === 'string' ? item.item_reply_preview.trim() : '';
+    const chatHistoryCount = Number(item.chat_history_count || 0);
+
+    let html = `<div class="ai-test-context-preview-meta">`;
+    html += `<span>商品：${escapeHtml(title)}</span>`;
+    html += `<span>参考价：${escapeHtml(price)}</span>`;
+    if (isMultiSpec) {
+        html += `<span class="badge bg-secondary">多规格</span>`;
+    }
+    if (item.has_item_reply) {
+        html += `<span class="badge bg-info text-dark">已设商品自动回复</span>`;
+    }
+    const itemSysPrompt = aiItemSystemPromptsState && aiItemSystemPromptsState[selectedId];
+    if (itemSysPrompt && itemSysPrompt.prompt) {
+        html += `<span class="badge bg-primary">已设专属系统提示词</span>`;
+    }
+    if (chatHistoryCount > 0) {
+        html += `<span class="badge bg-light text-dark border">历史聊天 ${chatHistoryCount} 条</span>`;
+    }
+    html += `</div>`;
+
+    if (desc) {
+        const shortDesc = desc.length > 400 ? `${desc.slice(0, 400)}...` : desc;
+        html += `<div class="ai-test-context-preview-body">描述：${escapeHtml(shortDesc)}</div>`;
+    } else {
+        html += `<div class="text-warning small">该商品当前暂无可读描述（可能是同步后未抓取详情），建议在“商品管理”中同步或编辑商品详情/AI专属说明。</div>`;
+    }
+
+    if (aiPrompt) {
+        const shortPrompt = aiPrompt.length > 250 ? `${aiPrompt.slice(0, 250)}...` : aiPrompt;
+        html += `<div class="ai-test-context-preview-body mt-1">AI专属说明：${escapeHtml(shortPrompt)}</div>`;
+    }
+    if (itemSysPrompt && itemSysPrompt.prompt) {
+        const modeText = itemSysPrompt.mode === 'replace' ? '替换' : '追加';
+        const shortSys = itemSysPrompt.prompt.length > 220 ? `${itemSysPrompt.prompt.slice(0, 220)}...` : itemSysPrompt.prompt;
+        html += `<div class="ai-test-context-preview-body mt-1">指定商品系统提示词（${modeText}）：${escapeHtml(shortSys)}</div>`;
+    }
+
+    html += `<div class="ai-test-context-preview-body mt-1">议价策略：${escapeHtml(bargainSummary)}</div>`;
+    if (useAutoReplyAsPrompt && itemReplyPreview) {
+        const shortReply = itemReplyPreview.length > 200 ? `${itemReplyPreview.slice(0, 200)}...` : itemReplyPreview;
+        html += `<div class="ai-test-context-preview-body mt-1">自动回复提示词参考：${escapeHtml(shortReply)}</div>`;
+    }
+    if (useItemChatHistoryAsPrompt && chatHistoryCount > 0) {
+        html += `<div class="ai-test-context-preview-body mt-1">历史问答参考：测试与正式回复时将自动去噪提取该商品历史问答作为受控参考上下文附带（非系统指令）</div>`;
+    }
+
+    previewEl.innerHTML = html;
+    previewEl.style.display = 'block';
+}
+
+async function loadAITestItems(accountId, loadVersion) {
+    const select = document.getElementById('testItemSelect');
+    if (!select) return;
+
+    aiTestItemsMap = new Map();
+    select.innerHTML = '';
+
+    let items = [];
+    try {
+        const data = await fetchJSON(`${apiBase}/items/cookie/${encodeURIComponent(accountId)}`);
+        if (loadVersion !== aiConfigLoadVersion) return;
+        items = Array.isArray(data && data.items) ? data.items : [];
+    } catch (error) {
+        if (loadVersion !== aiConfigLoadVersion) return;
+        console.warn('加载AI测试商品列表失败，将使用自定义模式:', error);
+    }
+
+    items.forEach(item => {
+        if (!item || !item.item_id) return;
+        const itemId = String(item.item_id);
+        aiTestItemsMap.set(itemId, item);
+        const option = document.createElement('option');
+        option.value = itemId;
+        const title = item.item_title || '未命名商品';
+        const price = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+            ? ` (${String(item.item_price).trim()})`
+            : '';
+        const noDescTag = extractReadableItemDescForPreview(item) ? '' : ' [暂无描述]';
+        option.textContent = `${title}${price}${noDescTag}`;
+        select.appendChild(option);
+    });
+
+    const customOption = document.createElement('option');
+    customOption.value = '__custom__';
+    customOption.textContent = '自定义测试商品（手动填写）';
+    select.appendChild(customOption);
+
+    select.value = items.length > 0 && items[0] && items[0].item_id ? String(items[0].item_id) : '__custom__';
+    renderAIBargainItems();
+    renderAIItemSystemPrompts();
+    onTestItemSelectChange();
 }
 
 function getCurrentAIModelValue() {
@@ -7548,13 +8284,13 @@ async function fetchAIModels({ manual = false, silent = false } = {}) {
 
 // 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
 function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
-    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
     const modelSelect = document.getElementById('aiModelName');
     const customModelInput = document.getElementById('customModelName');
-    let modelName = modelSelect.value;
+    let modelName = modelSelect ? modelSelect.value : '';
 
     if (modelName === 'custom') {
-        const customModelName = (customModelInput.value || '').trim();
+        const customModelName = (customModelInput?.value || '').trim();
         if (validateCustomModel && !customModelName) {
             showToast('请输入自定义模型名称', 'warning');
             return null;
@@ -7563,12 +8299,16 @@ function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     }
 
     const promptsObj = {};
-    const priceVal = (document.getElementById('promptPrice').value || '').trim();
-    const techVal = (document.getElementById('promptTech').value || '').trim();
-    const defaultVal = (document.getElementById('promptDefault').value || '').trim();
+    const priceVal = (document.getElementById('promptPrice')?.value || '').trim();
+    const techVal = (document.getElementById('promptTech')?.value || '').trim();
+    const defaultVal = (document.getElementById('promptDefault')?.value || '').trim();
     if (priceVal) promptsObj.price = priceVal;
     if (techVal) promptsObj.tech = techVal;
     if (defaultVal) promptsObj.default = defaultVal;
+    const itemSystemPromptsObj = _getNormalizedItemSystemPrompts();
+    if (Object.keys(itemSystemPromptsObj).length > 0) {
+        promptsObj.item_system_prompts = itemSystemPromptsObj;
+    }
     const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
     const memory = aiMemory.read(validateCustomModel);
     if (!memory) return null;
@@ -7576,14 +8316,20 @@ function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     return {
         ai_enabled: enabled,
         model_name: modelName,
-        api_key: document.getElementById('aiApiKey').value,
-        base_url: (document.getElementById('aiBaseUrl').value || '').trim(),
-        api_type: document.getElementById('aiApiType').value,
-        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent').value, 10),
-        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount').value, 100),
-        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds').value, 3),
         memory,
-        custom_prompts: customPromptsJson
+        api_key: document.getElementById('aiApiKey')?.value || '',
+        base_url: (document.getElementById('aiBaseUrl')?.value || '').trim(),
+        api_type: document.getElementById('aiApiType')?.value || '',
+        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent')?.value, 10),
+        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount')?.value, 100),
+        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds')?.value, 3),
+        custom_prompts: customPromptsJson,
+        bargain_config: JSON.stringify({
+            mode: aiBargainConfigState.mode || 'all_except_disabled',
+            items: aiBargainConfigState.items || {},
+        }),
+        use_auto_reply_as_prompt: Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked),
+        use_item_chat_history_as_prompt: Boolean(document.getElementById('aiUseItemChatHistoryAsPrompt')?.checked),
     };
 }
 
@@ -7616,7 +8362,19 @@ async function configAIReply(accountId) {
     document.getElementById('maxDiscountPercent').value = settings.max_discount_percent;
     document.getElementById('maxDiscountAmount').value = settings.max_discount_amount;
     document.getElementById('maxBargainRounds').value = settings.max_bargain_rounds;
-    // 解析自定义提示词 JSON，填入三个独立文本框
+
+    // 还原议价范围配置与自动回复提示词联动开关
+    aiBargainConfigState = parseBargainConfigState(settings.bargain_config);
+    const bargainModeSelect = document.getElementById('aiBargainMode');
+    if (bargainModeSelect) bargainModeSelect.value = aiBargainConfigState.mode;
+    const bargainSearchInput = document.getElementById('aiBargainItemSearch');
+    if (bargainSearchInput) bargainSearchInput.value = '';
+    const autoReplyPromptCheck = document.getElementById('aiUseAutoReplyAsPrompt');
+    if (autoReplyPromptCheck) autoReplyPromptCheck.checked = Boolean(settings.use_auto_reply_as_prompt);
+    const itemChatHistoryCheck = document.getElementById('aiUseItemChatHistoryAsPrompt');
+    if (itemChatHistoryCheck) itemChatHistoryCheck.checked = Boolean(settings.use_item_chat_history_as_prompt);
+
+    // 解析自定义提示词 JSON，填入三个独立文本框与指定商品系统提示词状态
     let prompts = {};
     if (settings.custom_prompts) {
         try { prompts = JSON.parse(settings.custom_prompts); } catch (e) { prompts = {}; }
@@ -7624,20 +8382,33 @@ async function configAIReply(accountId) {
     document.getElementById('promptPrice').value = prompts.price || '';
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
+    aiItemSystemPromptsState = parseItemSystemPromptsState(prompts);
+    const itemSysSearchInput = document.getElementById('aiItemSystemPromptSearch');
+    if (itemSysSearchInput) itemSysSearchInput.value = '';
 
     aiMemory.load(settings.memory || {});
     // 重置旧的测试结果区，避免串号显示
     const testResult = document.getElementById('testResult');
+    const testReplyContent = document.getElementById('testReplyContent');
+    const testContextDetails = document.getElementById('testContextDetails');
+    const testItemContextResult = document.getElementById('testItemContextResult');
     if (testResult) testResult.style.display = 'none';
+    if (testReplyContent) testReplyContent.textContent = '';
+    if (testContextDetails) testContextDetails.style.display = 'none';
+    if (testItemContextResult) testItemContextResult.textContent = '';
 
     // 记录打开弹窗时的已保存配置快照，用于测试成功后提醒保存未落库修改
     const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
     _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
 
-    // 切换设置显示状态（初始打开等弹窗显示后再统一拉取一次，避免重复请求）
+    // 更新状态提示、端点预览、议价区显隐并加载预设与商品（初始打开等弹窗显示后再统一拉取模型列表）
     toggleAIReplySettings({ triggerModelFetch: false });
     updateApiUrlPreview();
-    await loadAIPresets();
+    onBargainModeChange();
+    await Promise.all([
+        loadAIPresets(),
+        loadAITestItems(accountId, loadVersion)
+    ]);
     if (loadVersion !== aiConfigLoadVersion) return;
 
     // 绑定关闭弹窗时取消未完成模型拉取的清理监听（仅绑定一次）
@@ -7723,47 +8494,57 @@ function updateApiUrlPreview() {
     }
 }
 
-// 切换AI回复设置显示
+// 更新AI开关状态提示（配置区与测试区始终保持可见，支持未启用前先配置并测试）
 function toggleAIReplySettings({ triggerModelFetch = true } = {}) {
-    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
     const settingsDiv = document.getElementById('aiReplySettings');
     const bargainSettings = document.getElementById('bargainSettings');
     const promptSettings = document.getElementById('promptSettings');
     const testArea = document.getElementById('testArea');
+    const modeHint = document.getElementById('aiEnableModeHint');
 
-    if (enabled) {
-    settingsDiv.style.display = 'block';
-    bargainSettings.style.display = 'block';
-    promptSettings.style.display = 'block';
-    testArea.style.display = 'block';
-    if (triggerModelFetch) {
+    if (settingsDiv) settingsDiv.style.display = 'flex';
+    if (bargainSettings) bargainSettings.style.display = 'block';
+    if (promptSettings) promptSettings.style.display = 'block';
+    if (testArea) testArea.style.display = 'block';
+    if (modeHint) {
+        modeHint.classList.toggle('is-enabled', enabled);
+        modeHint.classList.toggle('is-draft', !enabled);
+        modeHint.textContent = enabled
+            ? '已开启：保存配置后线上聊天将按当前规则接入 AI 自动回复。'
+            : '未开启线上自动回复：可直接配置并在底部测试，确认后再开启保存。';
+    }
+    if (enabled && triggerModelFetch) {
         scheduleAIModelsFetch({ immediate: true, silent: true });
     }
-    } else {
-    settingsDiv.style.display = 'none';
-    bargainSettings.style.display = 'none';
-    promptSettings.style.display = 'none';
-    testArea.style.display = 'none';
-    cancelPendingAIModelsFetch();
-    }
+}
+
+// 判断当前 AI 配置是否为 Ollama 或自动识别模式下的本地 Ollama 地址
+function _isOllamaLikeAISettings(settings) {
+    const apiType = String((settings && settings.api_type) || '').trim();
+    if (apiType === 'ollama') return true;
+    if (apiType) return false;
+    const baseUrl = String((settings && settings.base_url) || '').trim().toLowerCase();
+    if (!baseUrl) return false;
+    return /(?:^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)|:11434(?:\/|$)|\bollama\b)/.test(baseUrl);
 }
 
 // 保存AI回复配置
 async function saveAIReplyConfig() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
-    const enabled = document.getElementById('aiReplyEnabled').checked;
-
-    // 如果启用AI回复，验证必填字段
-    if (enabled) {
-        const apiKey = document.getElementById('aiApiKey').value.trim();
-        if (!apiKey) {
-        showToast('请输入API密钥', 'warning');
-        return;
-        }
-    }
-    const settings = collectAIReplyFormSettings({ validateCustomModel: true });
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
+    const settings = collectAIReplyFormSettings({ validateCustomModel: enabled });
     if (!settings) {
+        return;
+    }
+
+    if (settings.ai_enabled && !settings.model_name) {
+        showToast('请选择或输入自定义模型名称', 'warning');
+        return;
+    }
+    if (settings.ai_enabled && !_isOllamaLikeAISettings(settings) && !settings.api_key.trim()) {
+        showToast('请输入API密钥', 'warning');
         return;
     }
 
@@ -7821,7 +8602,7 @@ async function _extractErrorMessage(response) {
     return rawText.trim();
 }
 
-// 测试AI回复（直接携带当前弹窗未保存表单参数进行内存态试跑）
+// 测试AI回复（直接使用当前弹窗未保存表单参数进行内存态试跑，无需先启用或先保存）
 async function testAIReply() {
     const trial = aiMemory.generation();
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
@@ -7834,6 +8615,8 @@ async function testAIReply() {
     const testResult = document.getElementById('testResult');
     const testResultAlert = document.getElementById('testResultAlert') || (testResult ? testResult.querySelector('.alert') : null);
     const testReplyContent = document.getElementById('testReplyContent');
+    const testContextDetails = document.getElementById('testContextDetails');
+    const testItemContextResult = document.getElementById('testItemContextResult');
 
     const setAlertVariant = (variant) => {
         if (!testResultAlert) return;
@@ -7844,32 +8627,57 @@ async function testAIReply() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
     const testMessage = document.getElementById('testMessage').value.trim();
-    const testItemPrice = document.getElementById('testItemPrice').value;
+    const selectedItemId = document.getElementById('testItemSelect')?.value || '__custom__';
 
     if (!testMessage) {
         showToast('请输入测试消息', 'warning');
         return;
     }
 
-    const currentSettings = collectAIReplyFormSettings({ validateCustomModel: true });
-    if (!currentSettings) {
+    const draftSettings = collectAIReplyFormSettings({ validateCustomModel: true });
+    if (!draftSettings) {
+        return;
+    }
+    if (!draftSettings.model_name) {
+        showToast('请先选择或输入 AI 模型名称', 'warning');
+        return;
+    }
+    if (!_isOllamaLikeAISettings(draftSettings) && !draftSettings.api_key.trim()) {
+        showToast('请先填写 API 密钥再测试', 'warning');
         return;
     }
 
-    // 构建测试数据（携带当前弹窗表单配置）
-    const testData = {
-        message: testMessage,
-        history: aiMemory.history(),
-        item_title: '测试商品',
-        item_price: parseFloat(testItemPrice) || 100,
-        item_desc: '这是一个用于测试AI回复功能的商品',
-        settings: currentSettings
-    };
+    // 构建测试数据（同时附带当前弹窗草稿配置）
+    let testData;
+    if (selectedItemId && selectedItemId !== '__custom__') {
+        testData = {
+            message: testMessage,
+            item_id: selectedItemId,
+            draft_settings: draftSettings,
+        };
+    } else {
+        const testItemTitle = (document.getElementById('testItemTitle')?.value || '').trim() || '测试商品';
+        const rawPrice = (document.getElementById('testItemPrice')?.value || '').trim();
+        const parsedPrice = rawPrice === '' ? 100 : Number(rawPrice);
+        const testItemDesc = (document.getElementById('testItemDesc')?.value || '').trim() || '这是一个用于测试AI回复功能的商品';
+        const testItemAiPrompt = (document.getElementById('testItemAiPrompt')?.value || '').trim();
+        testData = {
+            message: testMessage,
+            item_title: testItemTitle,
+            item_price: Number.isFinite(parsedPrice) ? parsedPrice : 100,
+            item_desc: testItemDesc,
+            ai_prompt: testItemAiPrompt,
+            draft_settings: draftSettings,
+        };
+    }
+    testData.history = aiMemory.history();
 
     // 显示加载状态
     setAlertVariant('alert-info');
-    testResult.style.display = 'block';
-    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
+    if (testResult) testResult.style.display = 'block';
+    if (testReplyContent) testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
+    if (testContextDetails) testContextDetails.style.display = 'none';
+    if (testItemContextResult) testItemContextResult.textContent = '';
 
     // 调用测试API
     const response = await fetch(`${apiBase}/ai-reply-test/${encodeURIComponent(accountId)}`, {
@@ -7893,7 +8701,12 @@ async function testAIReply() {
         replyNode.textContent = result.reply == null ? '' : String(result.reply);
         testReplyContent.appendChild(replyNode);
 
-        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(currentSettings) !== _aiConfigInitialSnapshot;
+        if (result.item_context && testContextDetails && testItemContextResult) {
+            testItemContextResult.textContent = result.item_context;
+            testContextDetails.style.display = 'block';
+        }
+
+        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(draftSettings) !== _aiConfigInitialSnapshot;
         if (hasUnsavedChanges) {
             const unsavedHint = document.createElement('div');
             unsavedHint.className = 'small text-muted mt-2 pt-2 border-top';
@@ -9212,7 +10025,7 @@ function renderMessageNotifications(accounts, notifications) {
     let channelsList = '';
     if (accountNotifications.length > 0) {
         channelsList = accountNotifications.map(n =>
-        `<span class="badge bg-${n.enabled ? 'success' : 'secondary'} me-1">${n.channel_name}</span>`
+        `<span class="badge bg-${n.enabled ? 'success' : 'secondary'} me-1">${escapeHtml(n.channel_name)}</span>`
         ).join('');
     } else {
         channelsList = '<span class="text-muted">未配置</span>';
@@ -9223,22 +10036,24 @@ function renderMessageNotifications(accounts, notifications) {
         '<span class="badge bg-secondary">禁用</span>';
 
     tr.innerHTML = `
-        <td><strong class="text-primary">${accountId}</strong></td>
+        <td><strong class="text-primary">${escapeHtml(accountId)}</strong></td>
         <td>${channelsList}</td>
         <td>${status}</td>
         <td>
         <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="configAccountNotification('${accountId}')" title="配置">
+            <button class="btn btn-sm btn-outline-primary" data-notif-action="config" title="配置">
             <i class="bi bi-gear"></i> 配置
             </button>
             ${accountNotifications.length > 0 ? `
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteAccountNotification('${accountId}')" title="删除配置">
+            <button class="btn btn-sm btn-outline-danger" data-notif-action="delete" title="删除配置">
             <i class="bi bi-trash"></i>
             </button>
             ` : ''}
         </div>
         </td>
     `;
+    tr.querySelector('[data-notif-action="config"]')?.addEventListener('click', () => configAccountNotification(accountId));
+    tr.querySelector('[data-notif-action="delete"]')?.addEventListener('click', () => deleteAccountNotification(accountId));
 
     tbody.appendChild(tr);
     });
@@ -9480,10 +10295,11 @@ function renderCardsList(cards) {
         specDisplay = `<span class="badge bg-warning-subtle text-warning border" title="历史遗留规格标记，规格现已统一在发货规则管理">旧规格<br>${specInfo}</span>`;
     }
 
+    const safeCardId = Number(card.id || 0);
     tr.innerHTML = `
         <td>
-        <div class="fw-bold">${card.name}</div>
-        ${card.description ? `<small class="text-muted">${card.description}</small>` : ''}
+        <div class="fw-bold">${escapeHtml(card.name)}</div>
+        ${card.description ? `<small class="text-muted">${escapeHtml(card.description)}</small>` : ''}
         </td>
         <td>${typeBadge}</td>
         <td>${specDisplay}</td>
@@ -9491,17 +10307,17 @@ function renderCardsList(cards) {
         <td>${delayDisplay}</td>
         <td>${statusBadge}</td>
         <td>
-        <small class="text-muted">${formatDateTime(card.created_at)}</small>
+        <small class="text-muted">${escapeHtml(formatDateTime(card.created_at))}</small>
         </td>
         <td>
         <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="editCard(${card.id})" title="编辑">
+            <button class="btn btn-sm btn-outline-primary" onclick="editCard(${safeCardId})" title="编辑">
             <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-info" onclick="testCard(${card.id})" title="测试">
+            <button class="btn btn-sm btn-outline-info" onclick="testCard(${safeCardId})" title="测试">
             <i class="bi bi-play"></i>
             </button>
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteCard(${card.id})" title="删除">
+            <button class="btn btn-sm btn-outline-danger" onclick="deleteCard(${safeCardId})" title="删除">
             <i class="bi bi-trash"></i>
             </button>
         </div>
@@ -10883,7 +11699,7 @@ function renderDeliveryRuleSpecPicker(modalKey) {
                 return `
                     <label class="delivery-spec-chip ${isChecked ? 'is-checked' : ''}">
                         <input type="checkbox" class="form-check-input mt-0" ${isChecked ? 'checked' : ''}
-                            onchange="toggleDeliveryRuleSpecChoice('${modalKey}', '${escapeHtml(itemId)}', ${idx}, this.checked)">
+                            data-spec-choice="1" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}" data-spec-idx="${idx}">
                         <span class="delivery-spec-chip-body">
                             <span class="d-block"><strong>${escapeHtml(s.spec_name)}</strong>: ${escapeHtml(s.spec_value)}</span>
                             ${s.spec_name_2 ? `<span class="d-block"><strong>${escapeHtml(s.spec_name_2)}</strong>: ${escapeHtml(s.spec_value_2)}</span>` : ''}
@@ -10902,8 +11718,8 @@ function renderDeliveryRuleSpecPicker(modalKey) {
                         <div class="text-muted" style="font-size: 0.75rem;">${escapeHtml(subtitle)} ${sourceBadge}</div>
                     </div>
                     <div class="d-flex gap-1 flex-shrink-0">
-                        ${specs.length > 0 ? `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="toggleAllDeliveryRuleSpecsForItem('${modalKey}', '${escapeHtml(itemId)}')">${allChecked ? '取消全选' : '全选'}</button>` : ''}
-                        ${showRefresh ? `<button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" ${isRefreshing ? 'disabled' : ''} onclick="refreshDeliveryRuleItemSpecs('${modalKey}', '${escapeHtml(itemId)}')">${isRefreshing ? '<span class="spinner-border spinner-border-sm me-1"></span>拉取中...' : '<i class="bi bi-arrow-clockwise me-1"></i>刷新规格'}</button>` : ''}
+                        ${specs.length > 0 ? `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" data-spec-action="toggle-all" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}">${allChecked ? '取消全选' : '全选'}</button>` : ''}
+                        ${showRefresh ? `<button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" ${isRefreshing ? 'disabled' : ''} data-spec-action="refresh" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}">${isRefreshing ? '<span class="spinner-border spinner-border-sm me-1"></span>拉取中...' : '<i class="bi bi-arrow-clockwise me-1"></i>刷新规格'}</button>` : ''}
                     </div>
                 </div>
                 ${chipsHtml}
@@ -10912,7 +11728,7 @@ function renderDeliveryRuleSpecPicker(modalKey) {
                     <input type="text" class="form-control form-control-sm" id="manualSpec1Val_${domSuffix}" placeholder="规格1值(如 win 版)">
                     <input type="text" class="form-control form-control-sm" id="manualSpec2Name_${domSuffix}" placeholder="规格2名(可选)">
                     <input type="text" class="form-control form-control-sm" id="manualSpec2Val_${domSuffix}" placeholder="规格2值(可选)">
-                    <button type="button" class="btn btn-outline-primary btn-sm text-nowrap" onclick="addManualDeliveryRuleSpec('${modalKey}', '${escapeHtml(itemId)}')">+添加</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm text-nowrap" data-spec-action="add-manual" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}">+添加</button>
                 </div>
             </div>
         `;
@@ -11944,7 +12760,7 @@ function renderExternalDeliveryRequests(requests) {
             ? `<div class="small text-success mt-1">已放行</div>`
             : '';
         const actionHtml = needsAction
-            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="resolveExternalDeliveryReview(${item.id}, '${escapeHtml(item.order_id || '')}')">核查放行</button>`
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" data-resolve-review-id="${Number(item.id || 0)}" data-resolve-order-id="${escapeHtml(item.order_id || '')}">核查放行</button>`
             : '<span class="text-muted small">-</span>';
         const msgText = item.message || item.error_code || '-';
         return `
@@ -14692,8 +15508,18 @@ function getItemDetailText(itemDetail) {
     try {
         // 尝试解析JSON
         const detail = JSON.parse(itemDetail);
-        if (detail.content) {
-            return detail.content;
+        if (detail && typeof detail === 'object') {
+            const direct = detail.content || detail.description || detail.desc || detail.detail;
+            if (typeof direct === 'string' && direct.trim()) {
+                return direct;
+            }
+            const itemDO = detail.itemDO || (detail.data && detail.data.itemDO);
+            if (itemDO && typeof itemDO === 'object') {
+                const nested = itemDO.desc || itemDO.description || itemDO.content;
+                if (typeof nested === 'string' && nested.trim()) {
+                    return nested;
+                }
+            }
         }
         return itemDetail;
     } catch (e) {
@@ -17243,15 +18069,22 @@ function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationTy
                 : `需要闲鱼${verificationTypeLabel}，请根据下方验证信息在手机闲鱼APP中完成操作`;
         }
     } else if (verificationUrl) {
+        const safeVerificationUrl = sanitizeExternalUrl(verificationUrl);
         // 隐藏截图
         if (screenshotImg) {
             screenshotImg.style.display = 'none';
         }
         
-        // 显示链接按钮
+        // 显示链接按钮（校验协议，防 javascript: XSS）
         if (linkButton) {
-            linkButton.href = verificationUrl;
-            linkButton.style.display = 'inline-block';
+            if (safeVerificationUrl) {
+                linkButton.href = safeVerificationUrl;
+                linkButton.rel = 'noopener noreferrer';
+                linkButton.style.display = 'inline-block';
+            } else {
+                linkButton.href = '#';
+                linkButton.style.display = 'none';
+            }
         }
         
         // 更新状态文本
@@ -17534,7 +18367,7 @@ function showQRCodeError(message) {
     document.getElementById('qrCodeContainer').innerHTML = `
     <div class="text-danger">
         <i class="bi bi-exclamation-triangle fs-1 mb-3"></i>
-        <p>${message}</p>
+        <p>${escapeHtml(message)}</p>
     </div>
     `;
     document.getElementById('qrCodeImage').style.display = 'none';
@@ -17689,7 +18522,7 @@ function showVerificationRequired(data) {
         </div>
         <div class="mb-4">
             <p class="text-muted mb-3">请使用手机闲鱼 APP 扫描下方二维码完成验证：</p>
-            <img src="${normalizeStaticAssetPath(screenshotPath)}?t=${Date.now()}" alt="闲鱼验证二维码" class="img-fluid rounded border" style="max-width: 360px; width: 100%; height: auto;">
+            <img src="${escapeHtml(normalizeStaticAssetPath(screenshotPath))}?t=${Date.now()}" alt="闲鱼验证二维码" class="img-fluid rounded border" style="max-width: 360px; width: 100%; height: auto;">
         </div>
         <div class="alert alert-info border-0">
             <i class="bi bi-lightbulb me-2"></i>
@@ -17703,6 +18536,7 @@ function showVerificationRequired(data) {
         </div>
     `;
     } else if (verificationUrl) {
+    const safeVerificationUrl = sanitizeExternalUrl(verificationUrl);
     verificationHtml = `
         <div class="text-center">
         <div class="mb-4">
@@ -17715,10 +18549,10 @@ function showVerificationRequired(data) {
         </div>
         <div class="mb-4">
             <p class="text-muted mb-3">二维码通常会自动出现；如果长时间未出现，可尝试使用兜底入口：</p>
-            <a href="${verificationUrl}" target="_blank" class="btn btn-outline-warning">
+            ${safeVerificationUrl ? `<a href="${escapeHtml(safeVerificationUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-warning">
             <i class="bi bi-box-arrow-up-right me-2"></i>
             打开兜底验证页面
-            </a>
+            </a>` : '<span class="text-muted small">当前验证链接不可用，请等待二维码刷新</span>'}
         </div>
         <div class="alert alert-info border-0">
             <i class="bi bi-lightbulb me-2"></i>
@@ -18260,7 +19094,9 @@ async function exportKeywords() {
 // 编辑备注
 function editRemark(cookieId, currentRemark) {
     console.log('editRemark called:', cookieId, currentRemark); // 调试信息
-    const remarkCell = document.querySelector(`[data-cookie-id="${cookieId}"] .remark-display`);
+    const remarkWrapper = Array.from(document.querySelectorAll('.remark-cell[data-cookie-id]'))
+        .find((el) => el.dataset.cookieId === String(cookieId));
+    const remarkCell = remarkWrapper ? remarkWrapper.querySelector('.remark-display') : null;
     if (!remarkCell) {
         console.log('remarkCell not found'); // 调试信息
         return;
@@ -18310,7 +19146,7 @@ function editRemark(cookieId, currentRemark) {
         isProcessing = true;
 
         try {
-            const response = await fetch(`${apiBase}/cookies/${cookieId}/remark`, {
+            const response = await fetch(`${apiBase}/cookies/${encodeURIComponent(cookieId)}/remark`, {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
@@ -18320,12 +19156,13 @@ function editRemark(cookieId, currentRemark) {
             });
 
             if (response.ok) {
-                // 更新显示
-                remarkCell.innerHTML = `
-                    <span class="remark-display" onclick="editRemark('${cookieId}', '${newRemark.replace(/'/g, '&#39;')}')" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
-                        ${newRemark || '<i class="bi bi-plus-circle text-muted"></i> 添加备注'}
-                    </span>
-                `;
+                // 更新显示（使用 textContent / escapeHtml，避免拼接内联 onclick）
+                remarkCell.dataset.remark = newRemark;
+                if (newRemark) {
+                    remarkCell.textContent = newRemark;
+                } else {
+                    remarkCell.innerHTML = '<i class="bi bi-plus-circle text-muted"></i> 添加备注';
+                }
                 showToast('备注更新成功', 'success');
             } else {
                 const errorData = await response.json();
@@ -19021,26 +19858,29 @@ function renderOutgoingConfigs(settings) {
 
 // 生成外发配置字段HTML
 function generateOutgoingFieldHtml(field, value) {
+    const safeId = escapeHtml(field.id);
+    const safeVal = escapeHtml(value ?? '');
+    const safePlaceholder = escapeHtml(field.placeholder ?? '');
     switch (field.type) {
         case 'select':
             let options = '';
             field.options.forEach(option => {
                 const selected = value === option.value ? 'selected' : '';
-                options += `<option value="${option.value}" ${selected}>${option.text}</option>`;
+                options += `<option value="${escapeHtml(option.value)}" ${selected}>${escapeHtml(option.text)}</option>`;
             });
-            return `<select class="form-select" id="${field.id}" name="${field.id}" ${field.required ? 'required' : ''}>${options}</select>`;
+            return `<select class="form-select" id="${safeId}" name="${safeId}" ${field.required ? 'required' : ''}>${options}</select>`;
         
         case 'password':
-            return `<input type="password" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="password" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
         
         case 'number':
-            return `<input type="number" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="number" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
         
         case 'email':
-            return `<input type="email" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="email" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
         
         default:
-            return `<input type="text" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="text" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
     }
 }
 
@@ -23090,7 +23930,7 @@ function refreshHotUpdateButtonState(updateInfo = remoteVersionInfo) {
     }
 
     dashboardHotUpdateGroup.classList.add('has-update');
-    dashboardHotUpdateBtn.innerHTML = `<i class="bi bi-cloud-download me-1"></i>有新版本 ${getHotUpdateTargetVersion(updateInfo)}`;
+    dashboardHotUpdateBtn.innerHTML = `<i class="bi bi-cloud-download me-1"></i>有新版本 ${escapeHtml(getHotUpdateTargetVersion(updateInfo))}`;
 }
 
 function updateHotUpdatePreferenceStatus(message = '', type = 'info') {
@@ -23312,7 +24152,7 @@ async function showUpdateInfo(newVersion) {
     // 构建更新内容列表
     let updateList = '';
     if (updateInfo.updates && updateInfo.updates.length > 0) {
-        updateList = updateInfo.updates.map(item => `<li style="color: var(--text-color); margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${item}</li>`).join('');
+        updateList = updateInfo.updates.map(item => `<li style="color: var(--text-color); margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${escapeHtml(item)}</li>`).join('');
     }
     
     // 构建安装方式区域
@@ -23325,30 +24165,34 @@ async function showUpdateInfo(newVersion) {
             if (method.steps && method.steps.length > 0) {
                 content = `
                     <div style="background: #1e293b; color: #e2e8f0; padding: 12px 14px; border-radius: 6px; font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; line-height: 1.6;">
-                        ${method.steps.map(step => `<div style="margin-bottom: 6px;">${step}</div>`).join('')}
+                        ${method.steps.map(step => `<div style="margin-bottom: 6px;">${escapeHtml(step)}</div>`).join('')}
                     </div>
                 `;
             }
             
             // 如果有下载链接（如EXE下载）
             if (method.downloads && method.downloads.length > 0) {
-                content = `
-                    <div class="d-flex flex-wrap gap-2">
-                        ${method.downloads.map(dl => `
-                            <a href="${dl.url}" target="_blank" class="btn btn-sm" style="background: #5a67d8; color: #fff; border: none; font-size: 14px; padding: 8px 16px;">
-                                <i class="bi bi-cloud-download me-1"></i>${dl.name}
-                                ${dl.extra ? `<small style="margin-left: 4px; opacity: 0.85;">(${dl.extra})</small>` : ''}
-                            </a>
-                        `).join('')}
-                    </div>
-                `;
+                const safeDownloadLinks = method.downloads.map(dl => {
+                    const safeUrl = sanitizeExternalUrl(dl.url);
+                    if (!safeUrl) return '';
+                    return `
+                        <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="background: #5a67d8; color: #fff; border: none; font-size: 14px; padding: 8px 16px;">
+                            <i class="bi bi-cloud-download me-1"></i>${escapeHtml(dl.name)}
+                            ${dl.extra ? `<small style="margin-left: 4px; opacity: 0.85;">(${escapeHtml(dl.extra)})</small>` : ''}
+                        </a>
+                    `;
+                }).filter(Boolean).join('');
+                if (safeDownloadLinks) {
+                    content = `<div class="d-flex flex-wrap gap-2">${safeDownloadLinks}</div>`;
+                }
             }
             
+            const safeIcon = /^[A-Za-z0-9_-]+$/.test(String(method.icon || '')) ? method.icon : 'bi-box';
             return `
                 <div style="margin-bottom: 10px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-color);">
                     <div class="d-flex align-items-center justify-content-between" style="background: #5a67d8; color: #fff; padding: 8px 12px;">
-                        <span style="font-size: 14px; font-weight: 600;"><i class="bi ${method.icon || 'bi-box'} me-1"></i>${method.name}</span>
-                        ${method.description ? `<small style="opacity: 0.85; font-size: 13px;">${method.description}</small>` : ''}
+                        <span style="font-size: 14px; font-weight: 600;"><i class="bi ${safeIcon} me-1"></i>${escapeHtml(method.name)}</span>
+                        ${method.description ? `<small style="opacity: 0.85; font-size: 13px;">${escapeHtml(method.description)}</small>` : ''}
                     </div>
                     <div style="background: var(--card-bg); color: var(--text-color); padding: 12px;">${content}</div>
                 </div>
@@ -23358,10 +24202,11 @@ async function showUpdateInfo(newVersion) {
     
     // 兼容旧格式：构建下载按钮（如果有下载地址）
     let downloadSection = '';
-    if (!installSection && updateInfo.downloadUrl) {
+    const safeDownloadUrl = sanitizeExternalUrl(updateInfo.downloadUrl);
+    if (!installSection && safeDownloadUrl) {
         downloadSection = `
             <div class="d-grid gap-2 mt-4">
-                <a href="${updateInfo.downloadUrl}" target="_blank" class="btn btn-success btn-lg">
+                <a href="${escapeHtml(safeDownloadUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-success btn-lg">
                     <i class="bi bi-download me-2"></i>立即下载新版本
                 </a>
             </div>
@@ -23370,10 +24215,11 @@ async function showUpdateInfo(newVersion) {
     
     // 兼容旧格式：构建备用下载地址
     let altDownloadSection = '';
-    if (!installSection && updateInfo.altDownloadUrl) {
+    const safeAltDownloadUrl = sanitizeExternalUrl(updateInfo.altDownloadUrl);
+    if (!installSection && safeAltDownloadUrl) {
         altDownloadSection = `
             <div class="text-center mt-2">
-                <a href="${updateInfo.altDownloadUrl}" target="_blank" class="text-muted small">
+                <a href="${escapeHtml(safeAltDownloadUrl)}" target="_blank" rel="noopener noreferrer" class="text-muted small">
                     <i class="bi bi-link-45deg me-1"></i>备用下载地址
                 </a>
             </div>
@@ -23397,20 +24243,20 @@ async function showUpdateInfo(newVersion) {
                         <div class="d-flex align-items-center justify-content-center gap-4 mb-4 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                             <div class="text-center">
                                 <div style="color: var(--text-secondary); font-size: 14px; margin-bottom: 4px;">当前</div>
-                                <div><span class="badge" style="background: #6c757d; color: #fff; font-size: 14px; padding: 6px 12px;">${LOCAL_VERSION}</span></div>
+                                <div><span class="badge" style="background: #6c757d; color: #fff; font-size: 14px; padding: 6px 12px;">${escapeHtml(LOCAL_VERSION)}</span></div>
                             </div>
                             <i class="bi bi-arrow-right" style="color: #28a745; font-size: 1.5rem;"></i>
                             <div class="text-center">
                                 <div style="color: var(--success-color); font-size: 14px; margin-bottom: 4px;">最新</div>
-                                <div><span class="badge" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${updateInfo.version}</span></div>
+                                <div><span class="badge" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${escapeHtml(updateInfo.version)}</span></div>
                             </div>
-                            ${updateInfo.releaseDate ? `<span style="color: var(--text-secondary); font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${updateInfo.releaseDate}</span>` : ''}
+                            ${updateInfo.releaseDate ? `<span style="color: var(--text-secondary); font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${escapeHtml(updateInfo.releaseDate)}</span>` : ''}
                         </div>
                         
                         <!-- 版本简介 -->
                         ${updateInfo.description ? `
                         <div class="alert alert-info rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
-                            <i class="bi bi-info-circle me-2"></i>${updateInfo.description}
+                            <i class="bi bi-info-circle me-2"></i>${escapeHtml(updateInfo.description)}
                         </div>
                         ` : ''}
                         
@@ -23425,7 +24271,7 @@ async function showUpdateInfo(newVersion) {
                         <!-- 重要提示 -->
                         ${updateInfo.notice ? `
                         <div class="alert alert-warning rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
-                            <i class="bi bi-exclamation-triangle me-2"></i><strong>注意：</strong>${updateInfo.notice}
+                            <i class="bi bi-exclamation-triangle me-2"></i><strong>注意：</strong>${escapeHtml(updateInfo.notice)}
                         </div>
                         ` : ''}
                         
@@ -23875,140 +24721,7 @@ async function showChangelogModal() {
     }
 }
 
-/**
- * 显示最新权益弹窗
- */
-async function showBenefitsModal() {
-    try {
-        // 获取权益信息（使用缓存或重新请求）
-        const benefitsData = await getBenefitsInfo();
-        
-        if (!benefitsData || !benefitsData.benefits || benefitsData.benefits.length === 0) {
-            showToast('暂无权益信息', 'info');
-            return;
-        }
-        
-        // 构建权益列表
-        const benefitsList = benefitsData.benefits.map(benefit => `
-            <a href="${benefit.url}" target="_blank" class="benefit-item" style="text-decoration: none; display: block; margin-bottom: 12px; border-radius: 12px; overflow: hidden; border: 1px solid var(--border-color); background: var(--card-bg); transition: all 0.3s ease; box-shadow: var(--shadow-sm);">
-                <div style="background: linear-gradient(135deg, ${benefit.color || '#667eea'}20, ${benefit.color || '#667eea'}10); padding: 16px; display: flex; align-items: center; gap: 16px;">
-                    <div style="width: 50px; height: 50px; border-radius: 12px; background: ${benefit.color || '#667eea'}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-                        <i class="bi ${benefit.icon || 'bi-gift'}" style="font-size: 24px; color: #fff;"></i>
-                    </div>
-                    <div style="flex: 1;">
-                        <div style="font-size: 16px; font-weight: 600; color: var(--text-color); margin-bottom: 4px;">${benefit.name}</div>
-                        <div style="font-size: 14px; color: var(--text-secondary);">${benefit.description || ''}</div>
-                    </div>
-                    <i class="bi bi-arrow-right-circle" style="font-size: 20px; color: ${benefit.color || '#667eea'};"></i>
-                </div>
-            </a>
-        `).join('');
-        
-        const modalHtml = `
-            <div class="modal fade" id="benefitsModal" tabindex="-1">
-                <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
-                    <div class="modal-content" style="border: none; border-radius: 16px; overflow: hidden; box-shadow: 0 12px 40px rgba(0,0,0,0.15);">
-                        <!-- 头部 -->
-                        <div class="modal-header py-3" style="background: linear-gradient(135deg, #ff6b6b 0%, #feca57 50%, #48dbfb 100%); border: none;">
-                            <h5 class="modal-title mb-0" style="color: #fff; font-weight: 700; font-size: 20px; text-shadow: 0 1px 2px rgba(0,0,0,0.1);">
-                                <i class="bi bi-gift me-2"></i>最新权益 · 薅羊毛专区
-                            </h5>
-                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
-                        </div>
-                        <!-- 内容 -->
-                        <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
-                            <!-- 提示区域 -->
-                            <div class="alert alert-warning rounded-3 p-3 mb-4" style="font-size: 14px; line-height: 1.6;">
-                                <i class="bi bi-lightbulb me-2"></i>
-                                <strong>温馨提示：</strong>以下是精选的优质权益资源，点击即可跳转查看详情。持续更新中~
-                            </div>
-                            
-                            <!-- 权益列表 -->
-                            <div class="benefits-list">
-                                ${benefitsList}
-                            </div>
-                            
-                            <!-- 底部说明 -->
-                            <div class="text-center mt-3" style="color: var(--text-secondary); font-size: 13px;">
-                                <i class="bi bi-info-circle me-1"></i>
-                                以上权益由系统推荐，如有问题请联系管理员
-                            </div>
-                        </div>
-                        <!-- 底部 -->
-                        <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
-                            <button type="button" class="btn" style="background: linear-gradient(135deg, #667eea, #764ba2); color: #fff; border: none; font-size: 15px; padding: 10px 24px; border-radius: 8px;" data-bs-dismiss="modal">
-                                <i class="bi bi-x-lg me-1"></i>关闭
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <style>
-                .benefit-item:hover {
-                    transform: translateX(5px);
-                    box-shadow: 0 4px 16px rgba(0,0,0,0.1) !important;
-                }
-            </style>
-        `;
-        
-        // 移除已存在的模态框
-        const existingModal = document.getElementById('benefitsModal');
-        if (existingModal) {
-            existingModal.remove();
-        }
-        
-        // 添加新的模态框
-        document.body.insertAdjacentHTML('beforeend', modalHtml);
-        
-        // 显示模态框
-        const modal = new bootstrap.Modal(document.getElementById('benefitsModal'));
-        modal.show();
-        
-    } catch (error) {
-        console.error('显示权益弹窗失败:', error);
-        showToast('获取权益信息失败', 'danger');
-    }
-}
-
-/**
- * 获取权益信息（使用缓存或重新请求）
- */
-async function getBenefitsInfo() {
-    // 如果已有缓存的远程版本信息并包含权益，直接使用
-    if (remoteVersionInfo && remoteVersionInfo.benefits) {
-        return remoteVersionInfo;
-    }
-
-    // 从远程获取权益信息
-    try {
-        const response = await fetch('http://116.196.116.76/version.php', {
-            method: 'GET',
-            headers: {
-                'Accept': 'application/json'
-            }
-        });
-
-        if (!response.ok) {
-            showToast('获取权益信息失败: 网络错误', 'danger');
-            return null;
-        }
-
-        const result = await response.json();
-
-        if (result.error || !result.success) {
-            showToast('获取权益信息失败: ' + (result.message || '未知错误'), 'danger');
-            return null;
-        }
-
-        remoteVersionInfo = result.data;
-        return remoteVersionInfo;
-
-    } catch (error) {
-        console.error('获取权益信息失败:', error);
-        showToast('获取权益信息失败: ' + error.message, 'danger');
-        return null;
-    }
-}
+// 已移除遗留明文 HTTP 远程权益查询代码（原 version.php 入口已废弃）
 
 // ========================= 验证截图相关功能 =========================
 
@@ -24298,7 +25011,7 @@ async function showVersionInfo(version) {
             <div class="mb-3 p-3 rounded-3" style="background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg)); border-left: 4px solid var(--success-color);">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                     <div>
-                        <span class="badge me-2" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${version}</span>
+                        <span class="badge me-2" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${escapeHtml(version)}</span>
                         <span class="badge bg-success" style="font-size: 12px;">当前</span>
                     </div>
                 </div>
@@ -24324,7 +25037,7 @@ async function showVersionInfo(version) {
                         <div class="mb-4">
                             <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-tag me-2"></i>当前版本</h6>
                             <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
-                                <h4 class="mb-0" style="color: var(--primary-light); font-size: 24px;">${version}</h4>
+                                <h4 class="mb-0" style="color: var(--primary-light); font-size: 24px;">${escapeHtml(version)}</h4>
                             </div>
                         </div>
                         
@@ -24334,7 +25047,7 @@ async function showVersionInfo(version) {
                             <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div style="font-size: 15px; line-height: 1.7; color: var(--text-color);">
                                     <i class="bi bi-check-circle-fill text-success me-2"></i>
-                                    <strong>说明</strong>：${intro}
+                                    <strong>说明</strong>：${escapeHtml(intro)}
                                 </div>
                             </div>
                         </div>
@@ -24567,10 +25280,10 @@ function setHotUpdateButtonsLoading() {
 async function showHotUpdateConfirmDialog(updateInfo) {
     return new Promise((resolve) => {
         const filesInfo = updateInfo.files && updateInfo.files.length > 0
-            ? updateInfo.files.map(f => `<li><code>${f.path}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
+            ? updateInfo.files.map(f => `<li><code>${escapeHtml(f.path)}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
             : '<li>本次无新增或覆盖文件</li>';
         const deletedFilesInfo = updateInfo.deleted_files && updateInfo.deleted_files.length > 0
-            ? updateInfo.deleted_files.map(f => `<li><code>${f.path}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
+            ? updateInfo.deleted_files.map(f => `<li><code>${escapeHtml(f.path)}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
             : '';
         
         const totalSizeKB = (updateInfo.total_size / 1024).toFixed(2);
@@ -24602,12 +25315,12 @@ async function showHotUpdateConfirmDialog(updateInfo) {
                             <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div>
                                     <div style="color: var(--text-secondary); font-size: 14px;">当前版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: var(--text-secondary);">${updateInfo.current_version}</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--text-secondary);">${escapeHtml(updateInfo.current_version)}</div>
                                 </div>
                                 <i class="bi bi-arrow-right" style="color: var(--success-color); font-size: 1.5rem;"></i>
                                 <div>
                                     <div style="color: var(--success-color); font-size: 14px;">目标版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: var(--success-color);">${updateInfo.new_version}</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--success-color);">${escapeHtml(updateInfo.new_version)}</div>
                                 </div>
                             </div>
                             
@@ -24773,7 +25486,7 @@ function showHotUpdateRestartDialog(updateData) {
                                 <strong>更新成功！</strong>
                             </p>
                             <p style="color: var(--text-secondary); font-size: 14px; margin-bottom: 0;">
-                                共更新 <strong>${updateData.updated_files.length}</strong> 个文件到版本 <strong>${updateData.new_version}</strong>
+                                共更新 <strong>${Number(updateData.updated_files?.length || 0)}</strong> 个文件到版本 <strong>${escapeHtml(updateData.new_version)}</strong>
                             </p>
                         </div>
                         

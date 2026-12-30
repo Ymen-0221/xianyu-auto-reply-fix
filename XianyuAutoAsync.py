@@ -42,7 +42,7 @@ from utils.notification_dispatcher import (
 )
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
-from utils.ai_item_context import build_ai_item_info
+from utils.ai_item_context import build_ai_item_info, extract_item_fields_from_pc_detail
 from utils import ai_memory, ai_product, sku_delivery, order_shipping, receipt_delivery
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
@@ -8489,6 +8489,46 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】检查是否需要滑块验证时出错: {self._safe_str(e)}")
             return False
 
+    def _create_isolated_http_session(
+        self,
+        *,
+        timeout: aiohttp.ClientTimeout,
+        use_account_proxy: bool = False,
+    ):
+        """创建不携带闲鱼 Cookie 与站点请求头的隔离 aiohttp Session。"""
+        connector = None
+        request_kwargs: Dict[str, Any] = {}
+        proxy_config = getattr(self, 'proxy_config', None) or {}
+        if use_account_proxy and proxy_config:
+            proxy_url = self._get_proxy_url() if hasattr(self, '_get_proxy_url') else None
+            proxy_type = str(proxy_config.get('proxy_type') or 'none').strip().lower()
+            if proxy_url and proxy_type == 'socks5':
+                try:
+                    from aiohttp_socks import ProxyConnector, ProxyType
+                    connector = ProxyConnector(
+                        proxy_type=ProxyType.SOCKS5,
+                        host=proxy_config.get('proxy_host'),
+                        port=proxy_config.get('proxy_port'),
+                        username=proxy_config.get('proxy_user') or None,
+                        password=proxy_config.get('proxy_pass') or None,
+                        rdns=True,
+                    )
+                except ImportError:
+                    logger.error(f"【{self.cookie_id}】SOCKS5代理需要安装 aiohttp-socks: pip install aiohttp-socks")
+            elif proxy_url and proxy_type in {'http', 'https'}:
+                request_kwargs['proxy'] = proxy_url
+            elif getattr(self, '_http_proxy_url', None):
+                request_kwargs['proxy'] = self._http_proxy_url
+        elif use_account_proxy and getattr(self, '_http_proxy_url', None):
+            request_kwargs['proxy'] = self._http_proxy_url
+
+        session = aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
+        return session, request_kwargs
+
     async def _probe_token_request_outbound_ip(self) -> Optional[str]:
         """探测当前 Token HTTP 链路的出口 IP；失败时放行，不阻断原流程。"""
         probe_url = os.environ.get(
@@ -8498,23 +8538,22 @@ class XianyuLive:
         if not probe_url:
             return None
         try:
-            if not self.session:
-                await self.create_session()
-            request_kwargs = {}
-            if getattr(self, '_http_proxy_url', None):
-                request_kwargs['proxy'] = self._http_proxy_url
-            async with self.session.get(
-                probe_url,
+            probe_session, request_kwargs = self._create_isolated_http_session(
                 timeout=aiohttp.ClientTimeout(total=5),
-                **request_kwargs,
-            ) as response:
-                if response.status != 200:
-                    return None
-                payload = await response.json(content_type=None)
-                ip_value = str((payload or {}).get('ip') or '').strip()
-                if ip_value:
-                    logger.info(f"【{self.cookie_id}】验证前已记录 Token 链路出口 IP 指纹")
-                    return ip_value
+                use_account_proxy=True,
+            )
+            async with probe_session:
+                async with probe_session.get(
+                    probe_url,
+                    **request_kwargs,
+                ) as response:
+                    if response.status != 200:
+                        return None
+                    payload = await response.json(content_type=None)
+                    ip_value = str((payload or {}).get('ip') or '').strip()
+                    if ip_value:
+                        logger.info(f"【{self.cookie_id}】验证前已记录 Token 链路出口 IP 指纹")
+                        return ip_value
         except Exception as probe_error:
             logger.debug(f"【{self.cookie_id}】Token 链路出口 IP 探测失败，按兼容模式继续: {probe_error}")
         return None
@@ -9852,7 +9891,34 @@ class XianyuLive:
             else:
                 logger.info(f"强制刷新商品详情，跳过缓存: {item_id}")
 
-            # 2. 尝试使用浏览器获取商品详情
+            # 2. 优先通过闲鱼PC商品详情API获取结构化描述与规格，失败再回退浏览器
+            try:
+                api_res = await self.get_item_info(item_id)
+                seller_id = self._extract_seller_id_from_pc_detail(api_res)
+                my_id = str(getattr(self, 'myid', '') or '').strip()
+                if seller_id and my_id and seller_id != my_id:
+                    logger.info(
+                        f"【{self.cookie_id}】跳过写入非本账号商品详情: item_id={item_id}, seller_id={seller_id}, myid={my_id}"
+                    )
+                else:
+                    fields = extract_item_fields_from_pc_detail(api_res)
+                    if fields and (fields.get('item_detail') or fields.get('item_description')):
+                        from db_manager import db_manager
+                        if (seller_id and my_id and seller_id == my_id) or (
+                            not seller_id and db_manager.get_item_info(self.cookie_id, item_id)
+                        ):
+                            db_manager.upsert_item_context_from_api(
+                                self.cookie_id, item_id, fields, overwrite_detail=force_refresh
+                            )
+                        detail_text = fields.get('item_detail') or fields.get('item_description') or ''
+                        if detail_text:
+                            await self._add_to_item_cache(item_id, detail_text)
+                            logger.info(f"成功通过API获取商品详情: {item_id}, 长度: {len(detail_text)}")
+                            return detail_text
+            except Exception as api_detail_err:
+                logger.debug(f"API获取商品详情失败，回退浏览器抓取: {item_id}, 错误: {self._safe_str(api_detail_err)}")
+
+            # 3. 尝试使用浏览器获取商品详情
             detail_from_browser = await self._fetch_item_detail_from_browser(item_id)
             if detail_from_browser:
                 # 保存到缓存（带大小限制）
@@ -10826,6 +10892,24 @@ class XianyuLive:
             await asyncio.sleep(0.5)
             return await self.get_item_info(item_id, retry_count + 1)
 
+    @staticmethod
+    def _extract_seller_id_from_pc_detail(detail) -> str:
+        """从闲鱼 PC 商品详情响应中提取卖家 ID。"""
+        if not isinstance(detail, dict):
+            return ''
+        data = detail.get('data') or {}
+        if not isinstance(data, dict):
+            return ''
+        seller = data.get('sellerDO') or {}
+        item_do = data.get('itemDO') or {}
+        seller_id = (
+            (seller.get('sellerId') if isinstance(seller, dict) else None)
+            or (seller.get('userId') if isinstance(seller, dict) else None)
+            or (item_do.get('sellerId') if isinstance(item_do, dict) else None)
+            or ''
+        )
+        return str(seller_id).strip()
+
     async def _is_item_owned_by_self(self, item_id: str):
         """判断商品是否属于本账号，用于区分本账号在会话中的买家/卖家身份。
 
@@ -10856,18 +10940,19 @@ class XianyuLive:
         # 本地没有：调商品详情接口比对卖家ID（结果缓存，避免重复请求）
         try:
             detail = await self.get_item_info(item_id)
-            data = (detail or {}).get('data') or {}
-            seller = data.get('sellerDO') or {}
-            seller_id = str(
-                seller.get('sellerId')
-                or seller.get('userId')
-                or (data.get('itemDO') or {}).get('sellerId')
-                or ''
-            ).strip()
+            seller_id = self._extract_seller_id_from_pc_detail(detail)
             if seller_id:
                 owned = seller_id == str(self.myid)
                 cache[item_id] = owned
-                if not owned:
+                if owned:
+                    try:
+                        fields = extract_item_fields_from_pc_detail(detail)
+                        if fields:
+                            from db_manager import db_manager
+                            db_manager.upsert_item_context_from_api(self.cookie_id, item_id, fields)
+                    except Exception as sync_err:
+                        logger.debug(f"【{self.cookie_id}】顺带同步商品上下文失败: {self._safe_str(sync_err)}")
+                else:
                     logger.info(
                         f"【{self.cookie_id}】商品 {item_id} 属于卖家 {seller_id}，"
                         f"本账号({self.myid})在该会话中是买家身份"
@@ -10922,12 +11007,25 @@ class XianyuLive:
                         logger.info(f"【{self.cookie_id}】从消息内容中提取商品ID: {id_match.group(1)}")
                         return id_match.group(1)
 
-            # 方法2: 遍历整个消息结构查找可能的商品ID
-            # 跳过的字段: "1" 是会话ID(chat_id/cid)，不包含商品ID
-            # 跳过可能包含非商品ID的字段
-            skip_keys = {'1', 'tradeId', 'trade_id', 'bizId', 'biz_id', 'orderId', 'order_id',
+            # 方法2: 优先从结构化协议字段 reminderUrl 提取，再递归查找
+            msg_1 = message.get('1')
+            msg_4 = message.get('4')
+            for url_candidate in (
+                (msg_1.get('10', {}).get('reminderUrl') if isinstance(msg_1, dict) and isinstance(msg_1.get('10'), dict) else None),
+                (msg_4.get('reminderUrl') if isinstance(msg_4, dict) else None),
+            ):
+                if isinstance(url_candidate, str) and url_candidate:
+                    url_match = re.search(r'[?&]itemId=(\d{10,})', url_candidate)
+                    if url_match:
+                        logger.info(f"从reminderUrl中提取商品ID: {url_match.group(1)}")
+                        return url_match.group(1)
+
+            # 跳过的字段: 简化消息中 "1" 为字符串会话ID(sid)，完整消息中 "1" 为字典载荷不可跳过
+            # 同时跳过买家聊天/展示正文字段，避免买家发送的第三方链接覆盖真实商品ID
+            skip_keys = {'tradeId', 'trade_id', 'bizId', 'biz_id', 'orderId', 'order_id',
                         'userId', 'user_id', 'senderId', 'sender_id', 'receiverId', 'receiver_id',
-                        'chatId', 'chat_id', 'conversationId', 'conversation_id', 'msgId', 'msg_id'}
+                        'chatId', 'chat_id', 'conversationId', 'conversation_id', 'msgId', 'msg_id',
+                        'reminderContent', 'reminderTitle', 'reminderNotice', 'detailNotice', 'summary'}
 
             def find_item_id_recursive(obj, path=""):
                 if isinstance(obj, dict):
@@ -10941,7 +11039,7 @@ class XianyuLive:
 
                     # 递归查找（跳过chat_id和其他非商品ID字段）
                     for key, value in obj.items():
-                        if key in skip_keys:
+                        if key in skip_keys or (key == '1' and isinstance(value, str)):
                             continue
                         result = find_item_id_recursive(value, f"{path}.{key}" if path else key)
                         if result:
@@ -10951,11 +11049,15 @@ class XianyuLive:
                     # 跳过chat_id格式的字符串（如 "56226853668@goofish"）
                     if '@goofish' in obj or '@xianyu' in obj:
                         return None
-                    # 只从URL中提取itemId参数，不从普通字符串中提取数字（避免误提取）
-                    if 'itemId=' in obj:
-                        id_match = re.search(r'itemId=(\d{10,})', obj)
+                    # 从URL或内嵌JSON片段中提取itemId参数
+                    for pattern in (
+                        r'itemId=(\d{10,})',
+                        r'(?:goofish\.com|2\.taobao\.com|tb\.cn)/item\?[^"\'\s]*\bid=(\d{10,})',
+                        r'["\']itemId["\']\s*:\s*["\']?(\d{10,})["\']?',
+                    ):
+                        id_match = re.search(pattern, obj)
                         if id_match:
-                            logger.info(f"从{path}的URL参数中提取商品ID: {id_match.group(1)}")
+                            logger.info(f"从{path}的字符串载荷中提取商品ID: {id_match.group(1)}")
                             return id_match.group(1)
 
                 return None
@@ -11178,17 +11280,24 @@ class XianyuLive:
                 return f"__IMAGE_SEND__{image_url}"
 
             elif image_url.startswith('/static/uploads/') or image_url.startswith('static/uploads/'):
-                # 本地图片，需要上传到闲鱼CDN
-                local_image_path = image_url.replace('/static/uploads/', 'static/uploads/')
-                if os.path.exists(local_image_path):
-                    logger.info(f"准备上传本地图片到闲鱼CDN: {local_image_path}")
+                # 本地图片必须通过规范化目录围栏校验，禁止路径穿越与验证截图访问
+                from utils.image_utils import image_manager
+                local_image_path = image_manager.resolve_managed_image_path(
+                    image_url,
+                    allow_verification_screenshots=False,
+                )
+                if local_image_path and os.path.isfile(local_image_path):
+                    logger.info(f"准备上传本地图片到闲鱼CDN: {os.path.basename(local_image_path)}")
 
                     # 使用图片上传器上传到闲鱼CDN
                     from utils.image_uploader import ImageUploader
                     uploader = ImageUploader(self.cookies_str)
 
                     async with uploader:
-                        cdn_url = await uploader.upload_image(local_image_path)
+                        cdn_url = await uploader.upload_image(
+                            local_image_path,
+                            allowed_dir=image_manager.upload_dir,
+                        )
                         if cdn_url:
                             logger.info(f"图片上传成功，CDN URL: {cdn_url}")
                             # 更新数据库中的图片URL为CDN URL
@@ -11265,7 +11374,7 @@ class XianyuLive:
         except Exception as e:
             logger.error(f"更新卡券图片URL失败: {e}")
 
-    async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str, batch=None):
+    async def get_ai_reply(self, send_user_name: str, send_user_id: str, send_message: str, item_id: str, chat_id: str, batch=None, ai_scope=None):
         """获取AI回复"""
         if not self._feature_enabled('ai'):
             return None
@@ -11286,25 +11395,145 @@ class XianyuLive:
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
 
-            # 从数据库获取商品信息
+            # 从数据库获取商品信息，缺失或缺少描述时按真实 item_id 自动补拉
             from db_manager import db_manager
             item_id = ai_memory.effective_item(db_manager,self.cookie_id,chat_id,send_user_id,item_id)
-            if AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
+            normalized_item_id = str(item_id or '').strip()
+            has_valid_item_id = bool(
+                normalized_item_id
+                and not normalized_item_id.startswith('auto_')
+                and normalized_item_id != '未知商品'
+            )
+            from_untrusted_text = False
+            if not has_valid_item_id and isinstance(send_message, str) and send_message:
+                link_match = re.search(
+                    r'(?:itemId=|(?:goofish\.com|2\.taobao\.com|tb\.cn)/item\?[^"\'\s]*\bid=)(\d{10,})',
+                    send_message,
+                )
+                if link_match:
+                    normalized_item_id = link_match.group(1)
+                    has_valid_item_id = True
+                    from_untrusted_text = True
+                    logger.info(f"【{self.cookie_id}】从消息文本链接中提取商品ID: {normalized_item_id}")
+
+            effective_item_id = normalized_item_id if has_valid_item_id else item_id
+            if AIPauseStore(db_manager).remaining(self.cookie_id, send_user_id, effective_item_id):
                 return None
             opts = ai_memory.options(db_manager.get_ai_reply_settings(self.cookie_id).get('memory'))
-            remote = await ai_memory.supplement(self,db_manager,chat_id,send_user_id,item_id,opts)
-            item_info_raw = db_manager.get_item_info(self.cookie_id, item_id)
+            remote = await ai_memory.supplement(self, db_manager, chat_id, send_user_id, effective_item_id, opts)
+            with db_manager.lock:
+                item_info_raw = db_manager.get_item_info(self.cookie_id, effective_item_id) if has_valid_item_id else None
+                product_stamp = ai_product.stamp(db_manager, self.cookie_id, effective_item_id)
+            item_info = build_ai_item_info(item_info_raw) if item_info_raw else None
 
-            if not item_info_raw:
-                logger.warning(f"数据库中无商品信息: {item_id}")
+            if has_valid_item_id and (item_info is None or item_info.get('desc') == '暂无商品描述'):
+                cooldown_map = getattr(self, '_item_detail_fetch_cooldown', None)
+                if cooldown_map is None:
+                    cooldown_map = self._item_detail_fetch_cooldown = {}
+                cooldown_seconds = 300
+                last_fail_ts = cooldown_map.get(effective_item_id, 0.0)
+                if time.time() - last_fail_ts < cooldown_seconds:
+                    logger.debug(
+                        f"【{self.cookie_id}】商品 {effective_item_id} 处于详情补拉冷却期，跳过本次实时请求"
+                    )
+                else:
+                    try:
+                        detail = await self.get_item_info(effective_item_id)
+                        seller_id = self._extract_seller_id_from_pc_detail(detail)
+                        my_id = str(getattr(self, 'myid', '') or '').strip()
+                        ownership_cache = getattr(self, '_item_ownership_cache', None)
+                        if ownership_cache is None:
+                            ownership_cache = self._item_ownership_cache = {}
+                        if seller_id and my_id:
+                            ownership_cache[effective_item_id] = (seller_id == my_id)
+
+                        if seller_id and my_id and seller_id != my_id:
+                            logger.warning(
+                                f"【{self.cookie_id}】拒绝写入非本账号商品 {effective_item_id} "
+                                f"(seller_id={seller_id}, myid={my_id}, from_text={from_untrusted_text})"
+                            )
+                            cooldown_map[effective_item_id] = time.time()
+                        else:
+                            fields = extract_item_fields_from_pc_detail(detail)
+                            if fields:
+                                can_persist = (
+                                    (seller_id and my_id and seller_id == my_id)
+                                    or (item_info_raw is not None and not seller_id)
+                                )
+                                if can_persist:
+                                    # 补拉期间若发生人工修改则放弃本次候选。仅接纳本次补拉造成的版本变化。
+                                    with db_manager.lock:
+                                        if product_stamp != ai_product.stamp(db_manager, self.cookie_id, effective_item_id):
+                                            return None
+                                        db_manager.upsert_item_context_from_api(self.cookie_id, effective_item_id, fields)
+                                        refreshed_raw = db_manager.get_item_info(self.cookie_id, effective_item_id)
+                                        product_stamp = ai_product.stamp(db_manager, self.cookie_id, effective_item_id)
+                                    if refreshed_raw:
+                                        item_info = build_ai_item_info(refreshed_raw)
+                                    else:
+                                        merged_raw = dict(item_info_raw or {})
+                                        for key in ('item_title', 'item_price', 'item_category', 'item_detail', 'is_multi_spec'):
+                                            if fields.get(key) not in (None, ''):
+                                                merged_raw[key] = fields[key]
+                                        item_info = build_ai_item_info(merged_raw)
+                                elif not from_untrusted_text:
+                                    logger.debug(
+                                        f"【{self.cookie_id}】商品 {effective_item_id} 未确认卖家归属，跳过写入本地 item_info"
+                                    )
+                                if item_info and item_info.get('desc') != '暂无商品描述':
+                                    cooldown_map.pop(effective_item_id, None)
+                                else:
+                                    cooldown_map[effective_item_id] = time.time()
+                            else:
+                                cooldown_map[effective_item_id] = time.time()
+                    except Exception as fetch_err:
+                        cooldown_map[effective_item_id] = time.time()
+                        logger.warning(f"【{self.cookie_id}】实时补拉商品 {effective_item_id} 详情失败: {self._safe_str(fetch_err)}")
+
+            if from_untrusted_text and not item_info:
+                return None
+            if ai_scope is not None:
+                ai_scope.update(item=effective_item_id, stamp=product_stamp)
+            if not item_info:
+                logger.warning(f"数据库中无商品信息且未能实时获取: {effective_item_id}")
                 # 使用默认商品信息
                 item_info = {
                     'title': '商品信息获取失败',
                     'price': '未知',
                     'desc': '暂无商品描述'
                 }
-            else:
-                item_info = build_ai_item_info(item_info_raw)
+
+            if has_valid_item_id:
+                try:
+                    ai_settings = db_manager.get_ai_reply_settings(self.cookie_id) or {}
+                    updated_fields = {}
+                    if ai_settings.get('use_auto_reply_as_prompt'):
+                        auto_reply_context = db_manager.get_item_auto_reply_context(self.cookie_id, effective_item_id)
+                        if auto_reply_context:
+                            updated_fields['auto_reply_context'] = auto_reply_context
+                    # 显式写入该键（含空串），避免 _build_messages 在查询为空时二次查库
+                    if ai_settings.get('use_item_chat_history_as_prompt', False):
+                        updated_fields['item_chat_history_context'] = db_manager.get_item_chat_history_context(
+                            self.cookie_id,
+                            effective_item_id,
+                            exclude_chat_id=chat_id,
+                        )
+                    else:
+                        updated_fields['item_chat_history_context'] = ''
+                    item_info = dict(item_info)
+                    item_info.update(updated_fields)
+                except Exception as auto_ctx_err:
+                    logger.debug(f"【{self.cookie_id}】加载商品自动回复/历史聊天提示词失败: {self._safe_str(auto_ctx_err)}")
+
+            logger.info(
+                f"【{self.cookie_id}】AI上下文摘要: item_id={effective_item_id}, "
+                f"title={str(item_info.get('title') or '')[:30]}, price={item_info.get('price', '未知')}, "
+                f"desc_len={len(str(item_info.get('desc') or ''))}, "
+                f"ai_prompt_len={len(str(item_info.get('ai_prompt') or ''))}, "
+                f"auto_reply_len={len(str(item_info.get('auto_reply_context') or ''))}, "
+                f"item_chat_history_len={len(str(item_info.get('item_chat_history_context') or ''))}, "
+                f"sku_count={len(item_info.get('sku_rows') or [])}"
+            )
 
             # 生成AI回复
             # 由于外部已实现防抖机制，跳过内部等待（skip_wait=True）
@@ -11314,7 +11543,7 @@ class XianyuLive:
                 chat_id=chat_id,
                 cookie_id=self.cookie_id,
                 user_id=send_user_id,
-                item_id=item_id,
+                item_id=effective_item_id,
                 skip_wait=True, batch=batch, remote=remote
             )
 
@@ -11446,7 +11675,7 @@ class XianyuLive:
         try:
             import aiohttp
 
-            logger.info(f"📱 QQ通知 - 开始处理配置数据: {config_data}")
+            logger.info(f"📱 QQ通知 - 开始处理配置(已配置字段: {sorted(config_data.keys()) if isinstance(config_data, dict) else []})")
 
             # 解析配置（QQ号码）
             qq_number = config_data.get('qq_number') or config_data.get('config', '')
@@ -11566,13 +11795,13 @@ class XianyuLive:
             import hashlib
             import base64
 
-            logger.info(f"📱 飞书通知 - 开始处理配置数据: {config_data}")
+            logger.info(f"📱 飞书通知 - 开始处理通知配置(字段数: {len(config_data) if isinstance(config_data, dict) else 0})")
 
             # 解析配置
             webhook_url = config_data.get('webhook_url', '')
             secret = config_data.get('secret', '')
 
-            logger.info(f"📱 飞书通知 - Webhook URL: {webhook_url[:50]}...")
+            logger.info(f"📱 飞书通知 - Webhook: {self._sanitize_api_url_for_log(webhook_url) if webhook_url else '未设置'}")
             logger.info(f"📱 飞书通知 - 是否有签名密钥: {'是' if secret else '否'}")
 
             if not webhook_url:
@@ -11644,7 +11873,7 @@ class XianyuLive:
             import json
             from urllib.parse import quote
 
-            logger.info(f"📱 Bark通知 - 开始处理配置数据: {config_data}")
+            logger.info(f"📱 Bark通知 - 开始处理通知配置(字段数: {len(config_data) if isinstance(config_data, dict) else 0})")
 
             # 解析配置
             server_url = config_data.get('server_url', 'https://api.day.app').rstrip('/')
@@ -11655,8 +11884,8 @@ class XianyuLive:
             group = config_data.get('group', 'xianyu')
             url = config_data.get('url', '')
 
-            logger.info(f"📱 Bark通知 - 服务器: {server_url}")
-            logger.info(f"📱 Bark通知 - 设备密钥: {device_key[:10]}..." if device_key else "📱 Bark通知 - 设备密钥: 未设置")
+            logger.info(f"📱 Bark通知 - 服务器: {self._sanitize_api_url_for_log(server_url)}")
+            logger.info(f"📱 Bark通知 - 设备密钥: {'已设置' if device_key else '未设置'}")
             logger.info(f"📱 Bark通知 - 标题: {title}")
 
             if not device_key:
@@ -11748,6 +11977,13 @@ class XianyuLive:
                 logger.warning("邮件通知配置不完整")
                 return False
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_host
+            try:
+                validate_outbound_host(smtp_server, smtp_port)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"邮件通知SMTP服务器地址被安全策略拦截: {sec_err}")
+                return False
+
             # 创建邮件
             msg = MIMEMultipart()
             msg['From'] = email_user
@@ -11779,17 +12015,19 @@ class XianyuLive:
                 except Exception as attach_error:
                     logger.error(f"添加邮件附件失败: {self._safe_str(attach_error)}")
 
-            # 发送邮件
+            # 发送邮件（严格校验证书与主机名）
+            import ssl
+            tls_context = ssl.create_default_context()
             server = None
             try:
                 if smtp_port == 465:
                     # 使用SSL连接（端口465）
-                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
+                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30, context=tls_context)
                 else:
                     # 使用普通连接，然后升级到TLS（端口587）
                     server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
                     if smtp_use_tls:
-                        server.starttls()
+                        server.starttls(context=tls_context)
                 
                 # 尝试登录
                 try:
@@ -14050,6 +14288,13 @@ class XianyuLive:
                 logger.error(f"API地址无效，规则ID: {rule.get('id')}")
                 return _err('failed', 'API_URL_INVALID', 'API 卡券请求地址无效')
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"API卡券请求地址被安全策略拦截(规则ID={rule.get('id')}): {sec_err}")
+                return _err('failed', 'API_URL_BLOCKED', f'安全拦截：{sec_err}')
+
             method = str(api_config.get('method') or 'GET').strip().upper()
             if method not in ('GET', 'POST'):
                 logger.error(f"不支持的HTTP方法: {method}")
@@ -14127,11 +14372,11 @@ class XianyuLive:
             ) as api_session:
                 if method == 'GET':
                     query_params = self._normalize_api_query_params(params) if params else None
-                    async with api_session.get(url, headers=request_headers, params=query_params) as response:
+                    async with api_session.get(url, headers=request_headers, params=query_params, allow_redirects=False) as response:
                         status_code = response.status
                         response_text = await response.text()
                 else:
-                    async with api_session.post(url, headers=request_headers, json=params) as response:
+                    async with api_session.post(url, headers=request_headers, json=params, allow_redirects=False) as response:
                         status_code = response.status
                         response_text = await response.text()
 
@@ -14282,6 +14527,13 @@ class XianyuLive:
                 logger.error(f"亦凡API下单地址未配置（api_config.api_url / YIFAN_API.order_create_url），已拒绝外发，规则ID: {rule.get('id')}")
                 return None
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(api_url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"亦凡API下单地址被安全策略拦截(规则ID={rule.get('id')}): {sec_err}")
+                return None
+
             # 如果需要充值账号，先进行账号询问和确认流程
             recharge_account = None
             if require_account:
@@ -14335,7 +14587,7 @@ class XianyuLive:
                 timeout=timeout_obj,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as yifan_session:
-                async with yifan_session.post(api_url, data=params) as response:
+                async with yifan_session.post(api_url, data=params, allow_redirects=False) as response:
                     status_code = response.status
                     response_text = await response.text()
 
@@ -14446,6 +14698,13 @@ class XianyuLive:
                 logger.error("亦凡API下单地址未配置（api_config.api_url / YIFAN_API.order_create_url），已拒绝外发")
                 return None
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(api_url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"亦凡API下单地址被安全策略拦截: {sec_err}")
+                return None
+
             # 构建API请求参数（所有值都转换为字符串，避免空格问题）
             timestamp = str(int(time.time()))
             params = {
@@ -14477,7 +14736,7 @@ class XianyuLive:
                 timeout=timeout_obj,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as yifan_session:
-                async with yifan_session.post(api_url, data=params) as response:
+                async with yifan_session.post(api_url, data=params, allow_redirects=False) as response:
                     status_code = response.status
                     response_text = await response.text()
 
@@ -15810,12 +16069,10 @@ class XianyuLive:
                     })
 
             await context.add_cookies(cookies)
-            logger.info(f"【{target_cookie_id}】已设置 {len(cookies)} 个扫码Cookie到浏览器")
-
-            # 打印设置的扫码Cookie详情
-            logger.info(f"【{target_cookie_id}】=== 设置到浏览器的扫码Cookie ===")
-            for i, cookie in enumerate(cookies, 1):
-                logger.info(f"【{target_cookie_id}】{i:2d}. {cookie['name']}: {cookie['value'][:50]}{'...' if len(cookie['value']) > 50 else ''}")
+            logger.info(
+                f"【{target_cookie_id}】已设置 {len(cookies)} 个扫码Cookie到浏览器"
+                f"（摘要: {self._summarize_cookie_string(qr_cookies_str)}）"
+            )
 
             # 创建页面
             page = await context.new_page()
@@ -16618,21 +16875,14 @@ class XianyuLive:
             # 打印完整的更新后Cookie（可选择性启用）
             logger.info(f"【{self.cookie_id}】更新后的Cookie摘要: {self._summarize_cookie_string(self.cookies_str)}")
 
-            # 打印主要的Cookie字段详情
+            # 仅记录重要 Cookie 字段的长度与变化标记，不输出明文或长前后缀
             important_cookies = ['_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 't', 'sgcookie', 'unb', 'uc1', 'uc3', 'uc4']
-            logger.info(f"【{self.cookie_id}】重要Cookie字段详情:")
+            logger.info(f"【{self.cookie_id}】重要Cookie字段状态:")
             for cookie_name in important_cookies:
                 if cookie_name in new_cookies_dict:
                     cookie_value = new_cookies_dict[cookie_name]
-                    # 对于敏感信息，只显示前后几位
-                    if len(cookie_value) > 20:
-                        display_value = f"{cookie_value[:8]}...{cookie_value[-8:]}"
-                    else:
-                        display_value = cookie_value
-
-                    # 标记是否发生了变化
                     change_mark = " [已变化]" if cookie_name in changed_cookies else " [新增]" if cookie_name in new_cookies else ""
-                    logger.info(f"【{self.cookie_id}】  {cookie_name}: {display_value}{change_mark}")
+                    logger.info(f"【{self.cookie_id}】  {cookie_name}: len={len(cookie_value)}{change_mark}")
 
             # 更新数据库中的Cookie
             await self.update_config_cookies()
@@ -17307,11 +17557,8 @@ class XianyuLive:
         return {}
 
     async def get_api_reply(self, msg_time, user_url, send_user_id, send_user_name, item_id, send_message, chat_id):
-        """调用API获取回复消息"""
+        """调用API获取回复消息（使用隔离 Session，禁止向外部回复接口携带闲鱼 Cookie）"""
         try:
-            if not self.session:
-                await self.create_session()
-
             api_config = AUTO_REPLY.get('api', {})
             timeout = aiohttp.ClientTimeout(total=api_config.get('timeout', 10))
 
@@ -17337,30 +17584,40 @@ class XianyuLive:
             if is_loopback_url(target_url):
                 request_headers[INTERNAL_REPLY_TOKEN_HEADER] = get_internal_reply_token()
 
-            async with self.session.post(
-                target_url,
-                json=payload,
-                headers=request_headers or None,
-                timeout=timeout
-            ) as response:
-                result = await response.json()
+            reply_session, _ = self._create_isolated_http_session(
+                timeout=timeout,
+                use_account_proxy=False,
+            )
+            async with reply_session:
+                async with reply_session.post(
+                    target_url,
+                    json=payload,
+                    headers=request_headers or None,
+                    timeout=timeout
+                ) as response:
+                    result = await response.json()
 
-                # 将code转换为字符串进行比较，或者直接用数字比较
-                if str(result.get('code')) == '200' or result.get('code') == 200:
-                    send_msg = result.get('data', {}).get('send_msg')
-                    if send_msg:
-                        # 格式化消息中的占位符
-                        return send_msg.format(
-                            send_user_id=payload['send_user_id'],
-                            send_user_name=payload['send_user_name'],
-                            send_message=payload['send_message']
-                        )
+                    # 将code转换为字符串进行比较，或者直接用数字比较
+                    if str(result.get('code')) == '200' or result.get('code') == 200:
+                        send_msg = result.get('data', {}).get('send_msg')
+                        if send_msg:
+                            # 单遍安全替换占位符，避免 .format() 触发格式串属性访问或花括号异常
+                            replacements = {
+                                'send_user_id': str(payload['send_user_id'] or ''),
+                                'send_user_name': str(payload['send_user_name'] or ''),
+                                'send_message': str(payload['send_message'] or ''),
+                            }
+                            return re.sub(
+                                r'\{(send_user_id|send_user_name|send_message)\}',
+                                lambda m: replacements[m.group(1)],
+                                str(send_msg),
+                            )
+                        else:
+                            logger.warning("API返回成功但无回复消息")
+                            return None
                     else:
-                        logger.warning("API返回成功但无回复消息")
+                        logger.warning(f"API返回错误: {result.get('msg', '未知错误')}")
                         return None
-                else:
-                    logger.warning(f"API返回错误: {result.get('msg', '未知错误')}")
-                    return None
 
         except asyncio.TimeoutError:
             logger.error("API调用超时")
@@ -17840,10 +18097,25 @@ class XianyuLive:
             reply = None
             reply_source = None
 
+            try:
+                ai_settings = db_manager.get_ai_reply_settings(self.cookie_id) or {}
+            except Exception:
+                ai_settings = {}
+            ai_paused_for_buyer = bool(AIPauseStore(db_manager).remaining(self.cookie_id, send_user_id, item_id))
+            ai_can_use_item_reply = bool(
+                ai_settings.get('ai_enabled')
+                and ai_settings.get('use_auto_reply_as_prompt')
+                and self._feature_enabled('ai') and self._feature_enabled('reply')
+                and not skip_ai_reply
+                and not ai_paused_for_buyer
+            )
+
             # 按 README 定义的优先级处理：
             # 指定商品回复 > 商品专用关键词 > 通用关键词 > 默认回复 > AI回复
-            reply = await self.get_item_specific_reply(send_user_name, send_user_id, send_message, item_id)
-            if reply:
+            # 若开启了「将商品自动回复作为 AI 提示词」，则指定商品回复作为 AI 提示词上下文（AI失败时仍回退该回复）
+            item_specific_reply = await self.get_item_specific_reply(send_user_name, send_user_id, send_message, item_id)
+            if item_specific_reply and not ai_can_use_item_reply:
+                reply = item_specific_reply
                 reply_source = '指定商品'
             else:
                 # 1. 尝试关键词匹配（内部已区分商品专用关键词和通用关键词）
@@ -17855,28 +18127,31 @@ class XianyuLive:
                 elif reply:
                     reply_source = '关键词'  # 标记为关键词回复
                 else:
-                    # 2. 关键词匹配失败后，使用默认回复兜底
-                    reply = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
-                    if reply == "EMPTY_REPLY":
-                        logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
-                        return
-                    elif reply == "SKIP_REPLY":
-                        logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复已命中过当前会话，跳过自动回复")
-                        return
-                    elif reply:
-                        reply_source = '默认'
-                    else:
+                    # 2. 关键词匹配失败后，若非 AI接管指定商品回复场景，使用默认回复兜底
+                    if not (item_specific_reply and ai_can_use_item_reply):
+                        reply = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
+                        if reply == "EMPTY_REPLY":
+                            logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
+                            return
+                        elif reply == "SKIP_REPLY":
+                            logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复已命中过当前会话，跳过自动回复")
+                            return
+                        elif reply:
+                            reply_source = '默认'
+
+                    if not reply:
                         # 3. 最后尝试AI回复
                         if skip_ai_reply:
                             logger.info(f"[{msg_time}] 【{self.cookie_id}】命中消息过滤规则，跳过AI回复")
-                        elif AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
+                        elif ai_paused_for_buyer:
                             logger.info('当前买家和商品处于人工接管的AI暂停期')
                         else:
                             ai_item = ai_memory.effective_item(db_manager,self.cookie_id,chat_id,send_user_id,item_id)
-                            product_stamp = ai_product.stamp(db_manager,self.cookie_id,ai_item)
+                            ai_scope = dict(item=ai_item, stamp=ai_product.stamp(db_manager,self.cookie_id,ai_item))
                             ai_edge = ai_memory.boundary(db_manager,self.cookie_id,chat_id)
                             ai_last = ai_memory.latest(db_manager,self.cookie_id,chat_id)
-                            reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id, batch=ai_batch)
+                            reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id, batch=ai_batch, ai_scope=ai_scope)
+                            ai_item, product_stamp = ai_scope['item'], ai_scope['stamp']
                             if reply:
                                 reply_source = 'AI'
                                 ai_filter_result = await self._apply_message_filters(
@@ -17911,6 +18186,16 @@ class XianyuLive:
                                             f"[{msg_time}] 【{self.cookie_id}】AI回复发送前命中{matched_names}，"
                                             "已执行规则动作，AI回复继续发送"
                                         )
+                            elif (item_specific_reply and ai_can_use_item_reply
+                                  and self._feature_enabled('reply')
+                                  and not AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,ai_item)
+                                  and not pause_manager.is_chat_paused(chat_id,self.cookie_id)
+                                  and ai_product.stamp(db_manager,self.cookie_id,ai_item) == product_stamp
+                                  and ai_memory.boundary(db_manager,self.cookie_id,chat_id) == ai_edge
+                                  and ai_memory.latest(db_manager,self.cookie_id,chat_id) == ai_last):
+                                logger.info(f"[{msg_time}] 【{self.cookie_id}】AI回复未生成，回退发送指定商品回复")
+                                reply = item_specific_reply
+                                reply_source = '指定商品'
 
             # 注意：这里只有商品ID，没有标题和详情，根据新的规则不保存到数据库
             # 商品信息会在其他有完整信息的地方保存（如发货规则匹配时）
@@ -18431,6 +18716,15 @@ class XianyuLive:
 
                 chat_id_raw = message_1.get("2", "")
                 chat_id = chat_id_raw.split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
+                if (not item_id or str(item_id).startswith('auto_') or item_id == '未知商品') and chat_id:
+                    try:
+                        from db_manager import db_manager as _db_item_lookup
+                        recovered_item_id = _db_item_lookup.get_latest_chat_item_id(self.cookie_id, chat_id)
+                        if recovered_item_id:
+                            logger.info(f"【{self.cookie_id}】[{msg_id}] 通过会话历史找回商品ID: {item_id} -> {recovered_item_id}")
+                            item_id = recovered_item_id
+                    except Exception as _item_lookup_err:
+                        logger.debug(f"【{self.cookie_id}】[{msg_id}] 会话商品ID回查失败: {self._safe_str(_item_lookup_err)}")
 
                 sender_nick_raw = str(message_10.get("senderNick") or '').strip()
                 if sender_nick_raw:
@@ -19886,17 +20180,24 @@ class XianyuLive:
                 # 已经是CDN链接，直接使用
                 logger.info(f"【{self.cookie_id}】使用已有的CDN图片链接: {image_url}")
             elif image_url.startswith('/static/uploads/') or image_url.startswith('static/uploads/'):
-                # 本地图片，需要上传到闲鱼CDN
-                local_image_path = image_url.replace('/static/uploads/', 'static/uploads/')
-                if os.path.exists(local_image_path):
-                    logger.info(f"【{self.cookie_id}】准备上传本地图片到闲鱼CDN: {local_image_path}")
+                # 本地图片必须通过规范化目录围栏校验，禁止路径穿越与验证截图访问
+                from utils.image_utils import image_manager
+                local_image_path = image_manager.resolve_managed_image_path(
+                    image_url,
+                    allow_verification_screenshots=False,
+                )
+                if local_image_path and os.path.isfile(local_image_path):
+                    logger.info(f"【{self.cookie_id}】准备上传本地图片到闲鱼CDN: {os.path.basename(local_image_path)}")
 
                     # 使用图片上传器上传到闲鱼CDN
                     from utils.image_uploader import ImageUploader
                     uploader = ImageUploader(self.cookies_str)
 
                     async with uploader:
-                        cdn_url = await uploader.upload_image(local_image_path)
+                        cdn_url = await uploader.upload_image(
+                            local_image_path,
+                            allowed_dir=image_manager.upload_dir,
+                        )
                         if cdn_url:
                             logger.info(f"【{self.cookie_id}】图片上传成功，CDN URL: {cdn_url}")
                             image_url = cdn_url
