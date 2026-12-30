@@ -276,7 +276,9 @@ def visible_incoming(db, row_id, account, platform_id):
 
 
 def effective_item(db, account, chat, buyer, item):
-    if _known(_id(item)) or not _known(_id(buyer)):
+    if item == '未知商品':
+        item = None
+    if _known(_id(item)) or not _known(_id(buyer)) or not _known(_id(chat)):
         return item
     with db.lock:
         start = boundary(db,account,chat)[0]
@@ -287,7 +289,7 @@ def effective_item(db, account, chat, buyer, item):
     for product, sender in rows:
         if _id(sender) != _id(buyer):
             return item
-        if _known(_id(product)):
+        if _known(_id(product)) and _id(product) not in ('未知商品', 'test_item'):
             return _id(product)
     return item
 

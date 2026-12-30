@@ -492,6 +492,15 @@ class AccessTests(unittest.TestCase):
                 showToast = () => {};
                 return await loadUsers();
             }"""))
+            with self.db.conn:
+                self.db.conn.execute('UPDATE users SET username=?, email=? WHERE id=?',
+                                     ('示例 <b>卖家</b>', 'test<em>文本</em>@example.invalid', self.uid))
+            self.assertTrue(page.evaluate('loadUsers()'))
+            card = page.locator(f'[data-user="{self.uid}"]')
+            self.assertIn('<b>卖家</b>', card.inner_text())
+            self.assertIn('<em>文本</em>', card.inner_text())
+            self.assertEqual(card.locator('b,em,[onclick]').count(), 0)
+            self.assertEqual(card.locator('[data-admin],[data-delete-user]').count(), 2)
             for selector in ('#defaultAccessGroup', '#accessFilter'):
                 control = page.locator(selector)
                 self.assertGreaterEqual(control.evaluate("e => parseFloat(getComputedStyle(e).paddingRight)"), 36)

@@ -8365,39 +8365,11 @@ Cookie数量: {cookie_count}
             logger.error(f"获取商品信息失败: {e}")
             return None
 
-    def get_latest_chat_item_id(self, cookie_id: str, chat_id: str) -> Optional[str]:
-        """按会话ID回查最近一次记录的有效商品ID（过滤auto_占位ID）。"""
-        normalized_chat_id = str(chat_id or '').strip().split('@')[0]
-        if not cookie_id or not normalized_chat_id:
+    def get_latest_chat_item_id(self, cookie_id: str, chat_id: str, buyer_id: str) -> Optional[str]:
+        """仅使用同买家最近半小时的有效消息，遵守移交与清除记忆边界。"""
+        if not cookie_id or not chat_id:
             return None
-        try:
-            with self.lock:
-                cursor = self.conn.cursor()
-                cursor.execute('''
-                SELECT item_id FROM chat_messages
-                WHERE cookie_id = ? AND chat_id = ?
-                  AND item_id IS NOT NULL AND TRIM(item_id) != ''
-                  AND item_id NOT LIKE 'auto_%' AND item_id != '未知商品'
-                ORDER BY id DESC LIMIT 1
-                ''', (cookie_id, normalized_chat_id))
-                row = cursor.fetchone()
-                if row and row[0]:
-                    return str(row[0]).strip()
-
-                cursor.execute('''
-                SELECT item_id FROM ai_conversations
-                WHERE cookie_id = ? AND chat_id = ?
-                  AND item_id IS NOT NULL AND TRIM(item_id) != ''
-                  AND item_id NOT LIKE 'auto_%' AND item_id NOT IN ('未知商品', 'test_item')
-                ORDER BY id DESC LIMIT 1
-                ''', (cookie_id, normalized_chat_id))
-                row = cursor.fetchone()
-                if row and row[0]:
-                    return str(row[0]).strip()
-                return None
-        except Exception as e:
-            logger.debug(f"回查会话商品ID失败: cookie_id={cookie_id}, chat_id={normalized_chat_id}, error={e}")
-            return None
+        return ai_memory.effective_item(self, cookie_id, chat_id, buyer_id, None)
 
     def upsert_item_context_from_api(self, cookie_id: str, item_id: str, fields: dict, overwrite_detail: bool = False) -> bool:
         """从商品详情API提取的字段安全写入或补全 item_info，仅写入 item_detail（避免 item_description 遮蔽后续编辑/强制刷新）且不覆盖 ai_prompt。"""

@@ -455,12 +455,16 @@ class MultiTenantAccessControlTests(unittest.TestCase):
         self.assertEqual(short_pwd_resp.status_code, 200)
         self.assertFalse(short_pwd_resp.json()["success"])
 
-        # 前端 createUserCard 不再使用内联 onclick 且对 username/email 转义
+        # 用户组版由独立模块渲染用户卡片，对显示内容转义并通过事件委托绑定按钮。
         app_js = (self.repo_root / "static" / "js" / "app.js").read_text(encoding="utf-8")
         self.assertNotIn("onclick=\"toggleUserAdmin('${user.id}', '${user.username}'", app_js)
         self.assertNotIn("onclick=\"deleteUser('${user.id}', '${user.username}')\"", app_js)
-        self.assertIn("js-toggle-user-admin", app_js)
-        self.assertIn("js-delete-user", app_js)
+        cards = (self.repo_root / "static/js/user-permissions.js").read_text(encoding="utf-8")
+        for field in ('username', 'email', 'group_name'):
+            self.assertIn('escapeHtml(u.' + field + ')', cards)
+        self.assertNotIn('onclick=', cards)
+        self.assertIn("button.hasAttribute('data-admin')", cards)
+        self.assertIn("button.hasAttribute('data-delete-user')", cards)
 
         # 前端 register.html showAlert 使用 textContent/TextNode 而非直接插值 innerHTML
         register_html = (self.repo_root / "static" / "register.html").read_text(encoding="utf-8")

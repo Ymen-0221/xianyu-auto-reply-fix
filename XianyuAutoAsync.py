@@ -11490,7 +11490,8 @@ class XianyuLive:
                         cooldown_map[effective_item_id] = time.time()
                         logger.warning(f"【{self.cookie_id}】实时补拉商品 {effective_item_id} 详情失败: {self._safe_str(fetch_err)}")
 
-            if from_untrusted_text and not item_info:
+            if from_untrusted_text and (not item_info or
+                    getattr(self, '_item_ownership_cache', {}).get(effective_item_id) is False):
                 return None
             if ai_scope is not None:
                 ai_scope.update(item=effective_item_id, stamp=product_stamp)
@@ -18719,7 +18720,7 @@ class XianyuLive:
                 if (not item_id or str(item_id).startswith('auto_') or item_id == '未知商品') and chat_id:
                     try:
                         from db_manager import db_manager as _db_item_lookup
-                        recovered_item_id = _db_item_lookup.get_latest_chat_item_id(self.cookie_id, chat_id)
+                        recovered_item_id = _db_item_lookup.get_latest_chat_item_id(self.cookie_id, chat_id, send_user_id)
                         if recovered_item_id:
                             logger.info(f"【{self.cookie_id}】[{msg_id}] 通过会话历史找回商品ID: {item_id} -> {recovered_item_id}")
                             item_id = recovered_item_id

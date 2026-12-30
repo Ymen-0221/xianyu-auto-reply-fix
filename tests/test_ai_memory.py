@@ -270,6 +270,11 @@ class ChatContextTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(memory.effective_item(self.db,'acc','c','other','auto_buyer_456'),'auto_buyer_456')
         self.assertEqual(self.db.get_ai_reply_settings('acc')['memory']['limit'],23)
         memory.reset(self.db,'acc','c')
+        self.assertIsNone(self.db.get_latest_chat_item_id('acc', 'c', 'buyer'))
+        self.add('重新选择', item='j')
+        self.add('没有商品', item='未知商品')
+        self.assertEqual(self.db.get_latest_chat_item_id('acc', 'c', 'buyer'), 'j')
+        self.assertIsNone(self.db.get_latest_chat_item_id('acc', 'c', 'another'))
         reopened = self.database_type(self.db.db_path)
         try:
             self.assertGreater(memory.boundary(reopened,'acc','c')[0],0)
